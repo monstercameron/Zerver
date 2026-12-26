@@ -23,7 +23,17 @@ const View = ctx_module.CtxView(.{
 
 fn cleanupSlot(comptime T: type, ctx: *zerver.CtxBase, slot: Slot) void {
     const id = @intFromEnum(slot);
-    if (ctx.slots.get(id)) |ptr| {
+    var ptr_opt: ?*anyopaque = null;
+    if (id < ctx_module.INLINE_SLOT_COUNT) {
+        ptr_opt = ctx.inline_slots[id];
+        ctx.inline_slots[id] = null;
+        ctx.inline_slot_types[id] = 0;
+    } else if (ctx.overflow_slots) |*overflow| {
+        if (overflow.fetchRemove(id)) |kv| {
+            ptr_opt = kv.value.ptr;
+        }
+    }
+    if (ptr_opt) |ptr| {
         const typed_ptr: *T = @ptrCast(@alignCast(ptr));
         if (comptime isU8SliceType(T)) {
             const slice_const: []const u8 = typed_ptr.*;
@@ -31,7 +41,6 @@ fn cleanupSlot(comptime T: type, ctx: *zerver.CtxBase, slot: Slot) void {
             ctx.allocator.free(slice_mut);
         }
         ctx.allocator.destroy(typed_ptr);
-        _ = ctx.slots.remove(id);
     }
 }
 
@@ -132,4 +141,144 @@ test "core decision helpers wrap outcomes" {
         },
         else => try std.testing.expect(false),
     }
+
+    const effects = [_]zerver.Effect{
+        .{ .db_get = .{ .key = "k:1", .token = 0 } },
+    };
+    const need_decision = core.need(.{
+        .effects = &effects,
+        .mode = .Sequential,
+        .join = .all,
+    });
+    switch (need_decision) {
+        .need => |n| {
+            try std.testing.expectEqual(@as(usize, 1), n.effects.len);
+            try std.testing.expectEqual(zerver.types.Mode.Sequential, n.mode);
+            try std.testing.expectEqual(zerver.types.Join.all, n.join);
+            try std.testing.expect(n.continuation == null);
+        },
+        else => try std.testing.expect(false),
+    }
+}
+
+const SchemaSlot = enum(u32) {
+    request_id = 0,
+    user_age = 1,
+    payload = 2,
+};
+
+fn schemaSlotType(comptime slot: SchemaSlot) type {
+    return switch (slot) {
+        .request_id => []const u8,
+        .user_age => u32,
+        .payload => []const u8,
+    };
+}
+
+const TestSchema = zerver.SlotSchema(SchemaSlot, schemaSlotType);
+
+test "SlotSchema exposes slotId, TypeOf, and verifyExhaustive" {
+    comptime TestSchema.verifyExhaustive();
+
+    try std.testing.expectEqual(@as(u32, 0), TestSchema.slotId(.request_id));
+    try std.testing.expectEqual(@as(u32, 1), TestSchema.slotId(.user_age));
+    try std.testing.expectEqual(@as(u32, 2), TestSchema.slotId(.payload));
+
+    try std.testing.expect(TestSchema.TypeOf(.request_id) == []const u8);
+    try std.testing.expect(TestSchema.TypeOf(.user_age) == u32);
+    try std.testing.expect(TestSchema.TypeOf(.payload) == []const u8);
+}
+
+const ProducerView = ctx_module.CtxView(.{
+    .slotTypeFn = schemaSlotType,
+    .reads = &.{},
+    .writes = &.{SchemaSlot.request_id},
+});
+
+const ConsumerView = ctx_module.CtxView(.{
+    .slotTypeFn = schemaSlotType,
+    .reads = &.{SchemaSlot.request_id},
+    .writes = &.{SchemaSlot.user_age},
+});
+
+const DuplicateWriterView = ctx_module.CtxView(.{
+    .slotTypeFn = schemaSlotType,
+    .reads = &.{SchemaSlot.request_id},
+    .writes = &.{SchemaSlot.request_id},
+});
+
+fn producerStep(_: *ProducerView) !zerver.Decision {
+    return core.continue_();
+}
+
+fn consumerStep(_: *ConsumerView) !zerver.Decision {
+    return core.continue_();
+}
+
+fn duplicateWriterStep(_: *DuplicateWriterView) !zerver.Decision {
+    return core.continue_();
+}
+
+test "validatePipeline and comptimeValidatePipeline accept valid ordering" {
+    const valid_pipeline = comptime [_]zerver.Step{
+        zerver.step("produce", producerStep),
+        zerver.step("consume", consumerStep),
+    };
+
+    comptime zerver.comptimeValidatePipeline(&valid_pipeline);
+    comptime zerver.comptimeValidatePipelineWithOptions(&valid_pipeline, .{
+        .reject_duplicate_writers = true,
+    });
+
+    try zerver.validatePipeline(&valid_pipeline);
+
+    const issues = try zerver.validatePipelineDetailed(allocator, &valid_pipeline, .{
+        .reject_duplicate_writers = true,
+    });
+    defer allocator.free(issues);
+    try std.testing.expectEqual(@as(usize, 0), issues.len);
+}
+
+test "validatePipeline rejects read-before-write" {
+    const invalid_pipeline = [_]zerver.Step{
+        zerver.step("consume_first", consumerStep),
+        zerver.step("produce_later", producerStep),
+    };
+
+    try std.testing.expectError(error.ReadBeforeWrite, zerver.validatePipeline(&invalid_pipeline));
+
+    const issues = try zerver.validatePipelineDetailed(allocator, &invalid_pipeline, .{});
+    defer allocator.free(issues);
+    try std.testing.expectEqual(@as(usize, 1), issues.len);
+    try std.testing.expectEqual(zerver.ValidationIssueKind.read_before_write, issues[0].kind);
+    try std.testing.expectEqual(@as(usize, 0), issues[0].step_index);
+    try std.testing.expectEqualStrings("consume_first", issues[0].step_name);
+    try std.testing.expectEqual(TestSchema.slotId(.request_id), issues[0].slot_id);
+
+    // Pre-seeding initial_slots resolves the read-before-write issue
+    const seeded_issues = try zerver.validatePipelineDetailed(allocator, &invalid_pipeline, .{
+        .initial_slots = &.{TestSchema.slotId(.request_id)},
+    });
+    defer allocator.free(seeded_issues);
+    try std.testing.expectEqual(@as(usize, 0), seeded_issues.len);
+}
+
+test "validatePipelineDetailed detects duplicate writers" {
+    const dup_pipeline = [_]zerver.Step{
+        zerver.step("produce", producerStep),
+        zerver.step("overwrite", duplicateWriterStep),
+    };
+
+    // Allowed by default
+    try zerver.validatePipeline(&dup_pipeline);
+
+    const issues = try zerver.validatePipelineDetailed(allocator, &dup_pipeline, .{
+        .reject_duplicate_writers = true,
+    });
+    defer allocator.free(issues);
+    try std.testing.expectEqual(@as(usize, 1), issues.len);
+    try std.testing.expectEqual(zerver.ValidationIssueKind.duplicate_writer, issues[0].kind);
+    try std.testing.expectEqual(@as(usize, 1), issues[0].step_index);
+    try std.testing.expectEqualStrings("overwrite", issues[0].step_name);
+    try std.testing.expectEqual(TestSchema.slotId(.request_id), issues[0].slot_id);
 }

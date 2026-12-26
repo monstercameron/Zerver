@@ -9,7 +9,7 @@ fn expectEq(comptime T: type, expected: T, actual: T) !void {
 }
 
 test "builder and renderer produce sqlite select" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

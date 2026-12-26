@@ -5,23 +5,6 @@ const ctx_module = zerver.ctx_module;
 
 const allocator = std.testing.allocator;
 
-fn cleanupSlotValue(comptime T: type, ctx: *zerver.CtxBase, token: u32) void {
-    if (ctx.slots.get(token)) |ptr| {
-        const typed_ptr: *T = @ptrCast(@alignCast(ptr));
-        ctx.allocator.destroy(typed_ptr);
-        _ = ctx.slots.remove(token);
-    }
-}
-
-fn cleanupOwnedStringSlot(ctx: *zerver.CtxBase, token: u32) void {
-    if (ctx.slots.get(token)) |ptr| {
-        const typed_ptr: *[]const u8 = @ptrCast(@alignCast(ptr));
-        ctx.allocator.free(typed_ptr.*);
-        ctx.allocator.destroy(typed_ptr);
-        _ = ctx.slots.remove(token);
-    }
-}
-
 test "CtxBase header lookup normalizes names" {
     var ctx = try zerver.CtxBase.init(allocator);
     defer ctx.deinit();
@@ -82,36 +65,44 @@ test "CtxBase runExitCallbacks executes in reverse order" {
 }
 
 test "CtxBase bufFmt duplicates returned slice" {
-    var ctx = try zerver.CtxBase.init(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    var ctx = try zerver.CtxBase.init(arena.allocator());
     defer ctx.deinit();
 
     const formatted = ctx.bufFmt("req-{d}", .{42});
-    defer ctx.allocator.free(formatted);
-
     try std.testing.expectEqualStrings("req-42", formatted);
 }
 
 test "CtxBase toJson escapes strings" {
-    var ctx = try zerver.CtxBase.init(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    var ctx = try zerver.CtxBase.init(arena.allocator());
     defer ctx.deinit();
 
     const Payload = struct { name: []const u8, text: []const u8 };
     const payload = Payload{ .name = "Zig", .text = "line\nquote\"" };
     const json = try ctx.toJson(payload);
-    defer ctx.allocator.free(json);
 
     try std.testing.expectEqualStrings("{\"name\":\"Zig\",\"text\":\"line\\nquote\\\"\"}", json);
 }
 
-test "CtxBase json parses body into type" {
-    var ctx = try zerver.CtxBase.init(allocator);
+test "CtxBase json parses escaped strings without use-after-free" {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    var ctx = try zerver.CtxBase.init(arena.allocator());
     defer ctx.deinit();
 
-    ctx.body = "{\"id\": 7, \"title\": \"hello\"}";
+    // Escaped sequences force std.json to allocate new strings inside the arena.
+    // Previously `defer parsed.deinit()` freed those strings before returning `value`.
+    ctx.body = "{\"id\": 7, \"title\": \"hello \\\"zerver\\\"\\nline2\"}";
     const Parsed = struct { id: u8, title: []const u8 };
     const value = try ctx.json(Parsed);
     try std.testing.expectEqual(@as(u8, 7), value.id);
-    try std.testing.expectEqualStrings("hello", value.title);
+    try std.testing.expectEqualStrings("hello \"zerver\"\nline2", value.title);
 }
 
 test "CtxBase roleAllow matches role" {
@@ -132,61 +123,95 @@ test "CtxBase idempotencyKey reads header" {
 }
 
 test "CtxBase newId returns non-empty duplicate" {
-    var ctx = try zerver.CtxBase.init(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    var ctx = try zerver.CtxBase.init(arena.allocator());
     defer ctx.deinit();
 
     const id = ctx.newId();
-    if (id.ptr != "0".ptr) {
-        defer ctx.allocator.free(id);
-        try std.testing.expect(id.len > 1);
-    } else {
-        try std.testing.expectEqualStrings("0", id);
-    }
+    try std.testing.expect(id.len > 0);
 }
 
-test "CtxBase slotPutString stores duplicate" {
-    var ctx = try zerver.CtxBase.init(allocator);
+test "CtxBase inline and overflow slots enforce runtime type safety" {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    var ctx = try zerver.CtxBase.init(arena.allocator());
     defer ctx.deinit();
 
+    // Inline slot (< 64)
     try ctx.slotPutString(11, "value");
     const stored = try ctx._get(11, []const u8);
-    try std.testing.expect(stored != null);
     try std.testing.expectEqualStrings("value", stored.?);
+    try std.testing.expectEqualStrings("value", (try ctx.slotGetString(11)).?);
 
-    // Cleanup duplicated storage to keep allocator balanced
-    cleanupOwnedStringSlot(&ctx, 11);
+    // Reading string slot as u32 must fail with SlotTypeMismatch (never UB ptrCast)
+    try std.testing.expectError(error.SlotTypeMismatch, ctx._get(11, u32));
+
+    // Overflow slot (>= 64)
+    try ctx._put(128, @as(u64, 9999));
+    try std.testing.expectEqual(@as(?u64, 9999), try ctx._get(128, u64));
+    try std.testing.expectError(error.SlotTypeMismatch, ctx._get(128, []const u8));
 }
 
-const Slot = enum(u32) { name, count };
+const Slot = enum(u32) { name, count, raw_json };
 
 fn slotType(comptime slot: Slot) type {
     return switch (slot) {
         .name => []const u8,
         .count => u32,
+        .raw_json => []const u8,
     };
 }
 
 const View = ctx_module.CtxView(.{
     .slotTypeFn = slotType,
-    .reads = &.{.name},
-    .writes = &.{ .name, .count },
+    .reads = &.{Slot.name},
+    .writes = &.{ Slot.name, Slot.count, Slot.raw_json },
 });
 
-test "CtxView put and require enforce slot access" {
-    var ctx = try zerver.CtxBase.init(allocator);
+test "CtxView supports both typed tags and enum literals plus slot-checked effects" {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    var ctx = try zerver.CtxBase.init(arena.allocator());
     defer ctx.deinit();
     var view = View{ .base = &ctx };
 
-    try view.put(Slot.name, "hello");
-    try view.put(Slot.count, 3);
+    try view.put(.name, "hello");
+    try view.put(Slot.count, 42);
 
-    const got = try view.require(Slot.name);
-    try std.testing.expectEqualStrings("hello", got);
+    try std.testing.expectEqualStrings("hello", try view.require(.name));
+    try std.testing.expectEqual(@as(u32, 42), try view.require(Slot.count));
+    try std.testing.expectEqualStrings("hello", (try view.optional(.name)).?);
 
-    const opt_count = try view.optional(Slot.count);
-    try std.testing.expect(opt_count.? == 3);
+    // Slot-checked effect helper guarantees .raw_json is in .writes and has []const u8 type
+    const eff = view.dbGet(.raw_json, "items/1");
+    try std.testing.expect(eff == .db_get);
+    try std.testing.expectEqual(@as(u32, @backingInt(Slot.raw_json)), eff.db_get.token);
+}
 
-    // Cleanup heap allocations performed by put
-    cleanupSlotValue([]const u8, &ctx, @intFromEnum(Slot.name));
-    cleanupSlotValue(u32, &ctx, @intFromEnum(Slot.count));
+const StrictWriteOnlyView = ctx_module.CtxView(.{
+    .slotTypeFn = slotType,
+    .reads = &.{},
+    .writes = &.{Slot.count},
+    .allow_write_read = false,
+});
+
+test "CtxView strict write-only view and SlotSchema work together" {
+    const Schema = zerver.SlotSchema(Slot, slotType);
+    comptime Schema.verifyExhaustive();
+    try std.testing.expectEqual(@as(u32, 0), Schema.slotId(.name));
+    try std.testing.expectEqual(@as(u32, 1), Schema.slotId(.count));
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    var ctx = try zerver.CtxBase.init(arena.allocator());
+    defer ctx.deinit();
+
+    var writer = StrictWriteOnlyView{ .base = &ctx };
+    try writer.put(.count, 99);
+    try std.testing.expectEqual(@as(?u32, 99), try writer.optional(.count));
 }

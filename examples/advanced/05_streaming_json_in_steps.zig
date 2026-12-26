@@ -32,15 +32,15 @@ pub const StreamingJsonWriter = struct {
     }
 
     pub fn deinit(self: *@This()) void {
-        self.buffer.deinit();
+        self.buffer.deinit(self.allocator);
     }
 
     /// Start a JSON object
     pub fn objectStart(self: *@This()) !void {
         if (self.needs_comma) {
-            try self.buffer.append(',');
+            try self.buffer.append(self.allocator, ',');
         }
-        try self.buffer.append('{');
+        try self.buffer.append(self.allocator, '{');
         self.depth += 1;
         self.needs_comma = false;
     }
@@ -48,16 +48,16 @@ pub const StreamingJsonWriter = struct {
     /// End a JSON object
     pub fn objectEnd(self: *@This()) !void {
         self.depth -= 1;
-        try self.buffer.append('}');
+        try self.buffer.append(self.allocator, '}');
         self.needs_comma = true;
     }
 
     /// Start a JSON array
     pub fn arrayStart(self: *@This()) !void {
         if (self.needs_comma) {
-            try self.buffer.append(',');
+            try self.buffer.append(self.allocator, ',');
         }
-        try self.buffer.append('[');
+        try self.buffer.append(self.allocator, '[');
         self.depth += 1;
         self.needs_comma = false;
     }
@@ -65,52 +65,52 @@ pub const StreamingJsonWriter = struct {
     /// End a JSON array
     pub fn arrayEnd(self: *@This()) !void {
         self.depth -= 1;
-        try self.buffer.append(']');
+        try self.buffer.append(self.allocator, ']');
         self.needs_comma = true;
     }
 
     /// Write a key-value pair
     pub fn keyValue(self: *@This(), key: []const u8, value: []const u8) !void {
         if (self.needs_comma) {
-            try self.buffer.append(',');
+            try self.buffer.append(self.allocator, ',');
         }
-        try self.buffer.writer().print("\"{s}\":{s}", .{ key, value });
+        try self.buffer.print(self.allocator, "\"{s}\":{s}", .{ key, value });
         self.needs_comma = true;
     }
 
     /// Write a string value
     pub fn stringValue(self: *@This(), value: []const u8) !void {
         if (self.needs_comma) {
-            try self.buffer.append(',');
+            try self.buffer.append(self.allocator, ',');
         }
-        try self.buffer.writer().print("\"{s}\"", .{value});
+        try self.buffer.print(self.allocator, "\"{s}\"", .{value});
         self.needs_comma = true;
     }
 
     /// Write a number value
     pub fn numberValue(self: *@This(), value: i64) !void {
         if (self.needs_comma) {
-            try self.buffer.append(',');
+            try self.buffer.append(self.allocator, ',');
         }
-        try self.buffer.writer().print("{}", .{value});
+        try self.buffer.print(self.allocator, "{}", .{value});
         self.needs_comma = true;
     }
 
     /// Write a boolean value
     pub fn boolValue(self: *@This(), value: bool) !void {
         if (self.needs_comma) {
-            try self.buffer.append(',');
+            try self.buffer.append(self.allocator, ',');
         }
-        try self.buffer.writeAll(if (value) "true" else "false");
+        try self.buffer.appendSlice(self.allocator, if (value) "true" else "false");
         self.needs_comma = true;
     }
 
     /// Write a null value
     pub fn nullValue(self: *@This()) !void {
         if (self.needs_comma) {
-            try self.buffer.append(',');
+            try self.buffer.append(self.allocator, ',');
         }
-        try self.buffer.writeAll("null");
+        try self.buffer.appendSlice(self.allocator, "null");
         self.needs_comma = true;
     }
 
@@ -167,7 +167,7 @@ fn continuation_stream_json(ctx_opaque: *anyopaque) !zerver.Decision {
     try writer.keyValue("total_records", "1000");
 
     // Start the data array
-    try writer.buffer.writer().print(",\"data\":", .{});
+    try writer.buffer.print(ctx.allocator, ",\"data\":", .{});
     try writer.arrayStart();
 
     // Simulate streaming 1000 records
@@ -175,10 +175,10 @@ fn continuation_stream_json(ctx_opaque: *anyopaque) !zerver.Decision {
     var i: usize = 0;
     while (i < 1000) : (i += 1) {
         try writer.objectStart();
-        try writer.buffer.writer().print("\"id\":{}", .{i + 1});
-        try writer.buffer.writer().print(",\"name\":\"Item {}\"", .{i + 1});
-        try writer.buffer.writer().print(",\"value\":{}", .{i * 10});
-        try writer.buffer.writer().print(",\"active\":{}", .{i % 2 == 0});
+        try writer.buffer.print(ctx.allocator, "\"id\":{}", .{i + 1});
+        try writer.buffer.print(ctx.allocator, ",\"name\":\"Item {}\"", .{i + 1});
+        try writer.buffer.print(ctx.allocator, ",\"value\":{}", .{i * 10});
+        try writer.buffer.print(ctx.allocator, ",\"active\":{}", .{i % 2 == 0});
         try writer.objectEnd();
 
         // In a real streaming implementation, you might flush here
@@ -233,7 +233,7 @@ pub fn step_stream_with_pagination(ctx: *zerver.CtxBase) !zerver.Decision {
     // Calculate offset for this page
     const offset = (page - 1) * limit;
 
-    try writer.buffer.writer().print(",\"items\":", .{});
+    try writer.buffer.print(ctx.allocator, ",\"items\":", .{});
     try writer.arrayStart();
 
     // Stream items for this page
@@ -242,9 +242,9 @@ pub fn step_stream_with_pagination(ctx: *zerver.CtxBase) !zerver.Decision {
         const item_id = offset + i + 1;
 
         try writer.objectStart();
-        try writer.buffer.writer().print("\"id\":{}", .{item_id});
-        try writer.buffer.writer().print(",\"title\":\"Streamed Item {}\"", .{item_id});
-        try writer.buffer.writer().print(",\"description\":\"This is item {} in the stream\"", .{item_id});
+        try writer.buffer.print(ctx.allocator, "\"id\":{}", .{item_id});
+        try writer.buffer.print(ctx.allocator, ",\"title\":\"Streamed Item {}\"", .{item_id});
+        try writer.buffer.print(ctx.allocator, ",\"description\":\"This is item {} in the stream\"", .{item_id});
         try writer.objectEnd();
     }
 
@@ -307,10 +307,9 @@ pub fn onError(ctx: *zerver.CtxBase) anyerror!zerver.Decision {
 // Main Demo
 // ============================================================================
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    zerver.runtime_io.setGlobalIo(init.io);
+    const allocator = init.gpa;
 
     std.debug.print("Streaming JSON Writer in Steps Example\n", .{});
     std.debug.print("=====================================\n\n", .{});
@@ -339,17 +338,17 @@ pub fn main() !void {
 
     // Test 1: Large dataset streaming
     std.debug.print("Test 1: GET /stream/large\n", .{});
-    const start1 = std.time.milliTimestamp();
+    const start1 = zerver.runtime_io.nowMs();
     const resp1 = try server.handleRequest("GET /stream/large HTTP/1.1\r\n\r\n", allocator);
-    const end1 = std.time.milliTimestamp();
+    const end1 = zerver.runtime_io.nowMs();
     std.debug.print("Response size: {} bytes\n", .{resp1.len});
     std.debug.print("Time: {}ms\n\n", .{end1 - start1});
 
     // Test 2: Paginated streaming
     std.debug.print("Test 2: GET /stream/paged?page=2&limit=50\n", .{});
-    const start2 = std.time.milliTimestamp();
+    const start2 = zerver.runtime_io.nowMs();
     const resp2 = try server.handleRequest("GET /stream/paged?page=2&limit=50 HTTP/1.1\r\n\r\n", allocator);
-    const end2 = std.time.milliTimestamp();
+    const end2 = zerver.runtime_io.nowMs();
     std.debug.print("Response size: {} bytes\n", .{resp2.len});
     std.debug.print("Time: {}ms\n\n", .{end2 - start2});
 

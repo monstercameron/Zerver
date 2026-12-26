@@ -6,10 +6,9 @@
 const std = @import("std");
 const zerver = @import("zerver");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    zerver.runtime_io.setGlobalIo(init.io);
+    const allocator = init.gpa;
 
     std.debug.print("Trace Recording Example\n", .{});
     std.debug.print("======================\n\n", .{});
@@ -22,18 +21,18 @@ pub fn main() !void {
     tracer.recordRequestStart();
 
     tracer.recordStepStart("authenticate");
-    std.time.sleep(5 * std.time.ns_per_ms);
+    zerver.runtime_io.sleepNs(5 * std.time.ns_per_ms);
     tracer.recordStepEnd("authenticate", "Continue");
 
     tracer.recordStepStart("fetch_data");
     tracer.recordEffectStart("db_get");
-    std.time.sleep(10 * std.time.ns_per_ms);
+    zerver.runtime_io.sleepNs(10 * std.time.ns_per_ms);
     tracer.recordEffectEnd("db_get", true);
     tracer.recordStepEnd("fetch_data", "Continue");
 
     tracer.recordStepStart("process");
     tracer.recordEffectStart("http_post");
-    std.time.sleep(15 * std.time.ns_per_ms);
+    zerver.runtime_io.sleepNs(15 * std.time.ns_per_ms);
     tracer.recordEffectEnd("http_post", true);
     tracer.recordStepEnd("process", "Done");
 

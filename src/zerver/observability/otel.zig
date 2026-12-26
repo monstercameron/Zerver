@@ -1,5 +1,6 @@
 // src/zerver/observability/otel.zig
 const std = @import("std");
+const runtime_io = @import("../runtime/io.zig");
 const telemetry = @import("telemetry.zig");
 const types = @import("../core/types.zig");
 const slog = @import("slog.zig");
@@ -381,6 +382,7 @@ const RequestRecord = struct {
     request_id: []const u8,
     trace_id: [16]u8,
     span_id: [8]u8,
+    parent_span_id: ?[8]u8,
     span_name: []const u8,
     start_time_unix_ns: u64,
     end_time_unix_ns: u64,
@@ -410,11 +412,16 @@ const RequestRecord = struct {
     ) !*RequestRecord {
         var record = try allocator.create(RequestRecord);
         errdefer allocator.destroy(record);
+
+        const trace_id: [16]u8 = parseHexBytes(16, event.trace_id) orelse randomTraceId();
+        const parent_span_id: ?[8]u8 = parseHexBytes(8, event.parent_span_id);
+
         record.* = .{
             .allocator = allocator,
             .request_id = try allocator.dupe(u8, event.request_id),
-            .trace_id = randomTraceId(),
+            .trace_id = trace_id,
             .span_id = randomSpanId(),
+            .parent_span_id = parent_span_id,
             .span_name = try std.fmt.allocPrint(allocator, "{s} {s}", .{ event.method, event.path }),
             .start_time_unix_ns = event.timestamp_ms * std.time.ns_per_ms,
             .end_time_unix_ns = event.timestamp_ms * std.time.ns_per_ms,
@@ -493,6 +500,16 @@ const RequestRecord = struct {
         }
         self.events.deinit(self.allocator);
 
+        // Clean up child spans and tracking maps
+        for (self.child_spans.items) |span| {
+            span.deinit();
+            self.allocator.destroy(span);
+        }
+        self.child_spans.deinit(self.allocator);
+        self.step_spans.deinit();
+        self.effect_spans.deinit();
+        self.step_stack.deinit(self.allocator);
+
         // Clean up job states
         var job_iter = self.job_states.iterator();
         while (job_iter.next()) |entry| {
@@ -565,33 +582,29 @@ const RequestRecord = struct {
         const span_name = try std.fmt.allocPrint(self.allocator, "zerver.step.{s}", .{event.name});
         defer self.allocator.free(span_name);
         var span = try ChildSpan.create(self.allocator, span_name, .internal, parent_span_id, start_ns);
-        errdefer {
+        var span_owned = false;
+        errdefer if (!span_owned) {
             span.deinit();
             self.allocator.destroy(span);
-        }
+        };
 
         try span.pushAttribute(try Attribute.initString(self.allocator, "step.name", event.name));
         try span.pushAttribute(try Attribute.initString(self.allocator, "step.layer", telemetry.stepLayerName(event.layer)));
         try span.pushAttribute(try Attribute.initInt(self.allocator, "step.sequence", @as(i64, @intCast(event.sequence))));
 
-        self.child_spans.append(self.allocator, span) catch |err| {
-            span.deinit();
-            self.allocator.destroy(span);
-            return err;
-        };
+        try self.child_spans.append(self.allocator, span);
+        span_owned = true;
 
         self.step_spans.put(event.sequence, span) catch |err| {
             _ = self.child_spans.pop();
-            span.deinit();
-            self.allocator.destroy(span);
+            span_owned = false;
             return err;
         };
 
         self.step_stack.append(self.allocator, span) catch |err| {
             _ = self.step_spans.remove(event.sequence);
             _ = self.child_spans.pop();
-            span.deinit();
-            self.allocator.destroy(span);
+            span_owned = false;
             return err;
         };
     }
@@ -599,7 +612,8 @@ const RequestRecord = struct {
     fn finishStepSpan(self: *RequestRecord, event: telemetry.StepEndEvent) !void {
         if (self.step_spans.fetchRemove(event.sequence)) |kv| {
             const span = kv.value;
-            span.end_time_unix_ns = span.start_time_unix_ns + event.duration_ms * std.time.ns_per_ms;
+            const dur_ns: u64 = if (event.duration_ns > 0) event.duration_ns else event.duration_ms * std.time.ns_per_ms;
+            span.end_time_unix_ns = span.start_time_unix_ns + dur_ns;
             try span.pushAttribute(try Attribute.initString(self.allocator, "step.outcome", event.outcome));
             try span.pushAttribute(try Attribute.initInt(self.allocator, "step.duration_ms", @as(i64, @intCast(event.duration_ms))));
 
@@ -623,10 +637,11 @@ const RequestRecord = struct {
         const span_name = try std.fmt.allocPrint(self.allocator, "zerver.effect.{s}", .{event.kind});
         defer self.allocator.free(span_name);
         var span = try ChildSpan.create(self.allocator, span_name, .client, parent_span_id, start_ns);
-        errdefer {
+        var span_owned = false;
+        errdefer if (!span_owned) {
             span.deinit();
             self.allocator.destroy(span);
-        }
+        };
 
         try span.pushAttribute(try Attribute.initInt(self.allocator, "effect.sequence", @as(i64, @intCast(event.sequence))));
         try span.pushAttribute(try Attribute.initInt(self.allocator, "effect.need_sequence", @as(i64, @intCast(event.need_sequence))));
@@ -640,53 +655,29 @@ const RequestRecord = struct {
 
         // Add domain-specific OTEL semantic attributes based on effect kind
         if (std.mem.startsWith(u8, event.kind, "http_")) {
-            // HTTP semantic conventions (OTEL spec)
             try span.pushAttribute(try Attribute.initString(self.allocator, "http.url", event.target));
-            try span.pushAttribute(try Attribute.initString(self.allocator, "http.method", event.kind[5..])); // Extract method from "http_get" etc
-        } else if (std.mem.startsWith(u8, event.kind, "tcp_")) {
-            // TCP semantic conventions
-            try span.pushAttribute(try Attribute.initString(self.allocator, "network.transport", "tcp"));
-            try span.pushAttribute(try Attribute.initString(self.allocator, "network.operation", event.kind[4..])); // Extract op from "tcp_connect" etc
-            try span.pushAttribute(try Attribute.initString(self.allocator, "network.peer.address", event.target));
-        } else if (std.mem.startsWith(u8, event.kind, "grpc_")) {
-            // gRPC semantic conventions (OTEL spec)
-            try span.pushAttribute(try Attribute.initString(self.allocator, "rpc.system", "grpc"));
-            try span.pushAttribute(try Attribute.initString(self.allocator, "rpc.service", event.target));
-            try span.pushAttribute(try Attribute.initString(self.allocator, "rpc.method", event.kind[5..])); // Extract method type
-        } else if (std.mem.startsWith(u8, event.kind, "websocket_")) {
-            // WebSocket semantic conventions
-            try span.pushAttribute(try Attribute.initString(self.allocator, "network.protocol.name", "websocket"));
-            try span.pushAttribute(try Attribute.initString(self.allocator, "websocket.operation", event.kind[10..])); // Extract op
-            try span.pushAttribute(try Attribute.initString(self.allocator, "websocket.url", event.target));
+            try span.pushAttribute(try Attribute.initString(self.allocator, "http.method", event.kind[5..]));
         } else if (std.mem.startsWith(u8, event.kind, "db_")) {
-            // Database semantic conventions (OTEL spec)
             try span.pushAttribute(try Attribute.initString(self.allocator, "db.system", "zerver"));
-            try span.pushAttribute(try Attribute.initString(self.allocator, "db.operation", event.kind[3..])); // Extract op from "db_get" etc
-            try span.pushAttribute(try Attribute.initString(self.allocator, "db.statement", event.target)); // key/prefix
+            try span.pushAttribute(try Attribute.initString(self.allocator, "db.operation", event.kind[3..]));
+            try span.pushAttribute(try Attribute.initString(self.allocator, "db.statement", event.target));
         } else if (std.mem.startsWith(u8, event.kind, "kv_cache_")) {
-            // Cache semantic conventions
             try span.pushAttribute(try Attribute.initString(self.allocator, "cache.system", "kv"));
-            try span.pushAttribute(try Attribute.initString(self.allocator, "cache.operation", event.kind[9..])); // Extract op
+            try span.pushAttribute(try Attribute.initString(self.allocator, "cache.operation", event.kind[9..]));
             try span.pushAttribute(try Attribute.initString(self.allocator, "cache.key", event.target));
         } else if (std.mem.startsWith(u8, event.kind, "file_")) {
-            // File I/O semantic conventions
             try span.pushAttribute(try Attribute.initString(self.allocator, "file.path", event.target));
-            try span.pushAttribute(try Attribute.initString(self.allocator, "file.operation", event.kind[5..])); // Extract op
-        } else if (std.mem.startsWith(u8, event.kind, "compute_") or std.mem.startsWith(u8, event.kind, "accelerator_")) {
-            // Compute semantic conventions
+            try span.pushAttribute(try Attribute.initString(self.allocator, "file.operation", event.kind[5..]));
+        } else if (std.mem.startsWith(u8, event.kind, "compute_")) {
             try span.pushAttribute(try Attribute.initString(self.allocator, "compute.operation", event.target));
         }
 
-        self.child_spans.append(self.allocator, span) catch |err| {
-            span.deinit();
-            self.allocator.destroy(span);
-            return err;
-        };
+        try self.child_spans.append(self.allocator, span);
+        span_owned = true;
 
         self.effect_spans.put(event.sequence, span) catch |err| {
             _ = self.child_spans.pop();
-            span.deinit();
-            self.allocator.destroy(span);
+            span_owned = false;
             return err;
         };
     }
@@ -694,7 +685,8 @@ const RequestRecord = struct {
     fn finishEffectSpan(self: *RequestRecord, event: telemetry.EffectEndEvent) !void {
         if (self.effect_spans.fetchRemove(event.sequence)) |kv| {
             const span = kv.value;
-            span.end_time_unix_ns = span.start_time_unix_ns + event.duration_ms * std.time.ns_per_ms;
+            const dur_ns: u64 = if (event.duration_ns > 0) event.duration_ns else event.duration_ms * std.time.ns_per_ms;
+            span.end_time_unix_ns = span.start_time_unix_ns + dur_ns;
             try span.pushAttribute(try Attribute.initBool(self.allocator, "effect.success", event.success));
             try span.pushAttribute(try Attribute.initInt(self.allocator, "effect.duration_ms", @as(i64, @intCast(event.duration_ms))));
             if (event.bytes_len) |len| {
@@ -950,11 +942,15 @@ const RequestRecord = struct {
                     try self.backfillJobEvents(job_span, state);
 
                     // Add job span to parent effect span's children
-                    try parent_span.pushEvent(try RequestEvent.init(
+                    var promo_event = try RequestEvent.init(
                         self.allocator,
                         "zerver.job_promoted",
                         event.timestamp_ms * std.time.ns_per_ms,
-                    ));
+                    );
+                    {
+                        errdefer promo_event.deinit();
+                        try parent_span.pushEvent(promo_event);
+                    }
 
                     // Store job span for export
                     try self.child_spans.append(self.allocator, job_span);
@@ -1099,11 +1095,15 @@ const RequestRecord = struct {
                 try self.backfillJobEvents(job_span, state);
 
                 // Store a promotion event on root span
-                try self.pushEvent(try RequestEvent.init(
+                var step_promo_event = try RequestEvent.init(
                     self.allocator,
                     "zerver.step_job_promoted",
                     event.timestamp_ms * std.time.ns_per_ms,
-                ));
+                );
+                {
+                    errdefer step_promo_event.deinit();
+                    try self.pushEvent(step_promo_event);
+                }
 
                 // Store job span for export
                 try self.child_spans.append(self.allocator, job_span);
@@ -1392,7 +1392,8 @@ const RequestRecord = struct {
     }
 
     fn applyRequestEnd(self: *RequestRecord, event: telemetry.RequestEndEvent) !void {
-        self.end_time_unix_ns = self.start_time_unix_ns + event.duration_ms * std.time.ns_per_ms;
+        const dur_ns: u64 = if (event.duration_ns > 0) event.duration_ns else event.duration_ms * std.time.ns_per_ms;
+        self.end_time_unix_ns = self.start_time_unix_ns + dur_ns;
         self.status_code = event.status_code;
         self.allocator.free(self.outcome);
         self.outcome = try self.allocator.dupe(u8, event.outcome);
@@ -1489,8 +1490,11 @@ const RequestRecord = struct {
     }
 };
 
-/// OTLP exporter subscribing to telemetry events and pushing JSON over HTTP.
+/// OTLP exporter subscribing to telemetry events and pushing JSON over HTTP
+/// on a dedicated background worker thread using a bounded ring buffer.
 pub const OtelExporter = struct {
+    pub const max_queued_records: usize = 256;
+
     allocator: std.mem.Allocator,
     client: http.Client,
     endpoint: []const u8,
@@ -1499,9 +1503,20 @@ pub const OtelExporter = struct {
     resource_attributes: std.ArrayList(Attribute),
     headers: std.ArrayList(http.Header),
     requests: std.StringHashMap(*RequestRecord),
-    mutex: std.Thread.Mutex = .{},
+    mutex: runtime_io.Mutex = .{},
     promote_queue_threshold_ms: i64,
     promote_park_threshold_ms: i64,
+
+    // Bounded async export queue + background worker thread
+    export_mutex: runtime_io.Mutex = .{},
+    export_cond: runtime_io.Condition = .{},
+    export_queue: [max_queued_records]*RequestRecord = undefined,
+    export_head: usize = 0,
+    export_tail: usize = 0,
+    export_count: usize = 0,
+    shutting_down: bool = false,
+    worker_thread: ?std.Thread = null,
+    dropped_records: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
     pub fn create(allocator: std.mem.Allocator, config: OtelConfig) !*OtelExporter {
         if (config.endpoint.len == 0) return error.MissingEndpoint;
@@ -1513,7 +1528,7 @@ pub const OtelExporter = struct {
 
     fn init(self: *OtelExporter, allocator: std.mem.Allocator, config: OtelConfig) !void {
         self.allocator = allocator;
-        self.client = http.Client{ .allocator = allocator };
+        self.client = http.Client{ .allocator = allocator, .io = runtime_io.io() };
         self.endpoint = try allocator.dupe(u8, config.endpoint);
         self.scope_name = try allocator.dupe(u8, config.instrumentation_scope_name);
         self.scope_version = try allocator.dupe(u8, config.instrumentation_scope_version);
@@ -1523,6 +1538,14 @@ pub const OtelExporter = struct {
         self.mutex = .{};
         self.promote_queue_threshold_ms = config.promote_queue_threshold_ms;
         self.promote_park_threshold_ms = config.promote_park_threshold_ms;
+        self.export_mutex = .{};
+        self.export_cond = .{};
+        self.export_head = 0;
+        self.export_tail = 0;
+        self.export_count = 0;
+        self.shutting_down = false;
+        self.worker_thread = null;
+        self.dropped_records = std.atomic.Value(u64).init(0);
 
         try self.addResourceAttribute(Attribute.initString(allocator, "service.name", config.service_name));
         try self.addResourceAttribute(Attribute.initString(allocator, "service.version", config.service_version));
@@ -1535,9 +1558,22 @@ pub const OtelExporter = struct {
         for (config.headers) |header| {
             try self.appendHeader(header.name, header.value);
         }
+
+        self.worker_thread = try std.Thread.spawn(.{}, exportWorkerMain, .{self});
     }
 
     pub fn deinit(self: *OtelExporter) void {
+        // Stop and join background exporter worker after draining queued records.
+        self.export_mutex.lock();
+        self.shutting_down = true;
+        self.export_cond.broadcast();
+        self.export_mutex.unlock();
+
+        if (self.worker_thread) |t| {
+            t.join();
+            self.worker_thread = null;
+        }
+
         self.client.deinit();
         self.allocator.free(self.endpoint);
         self.allocator.free(self.scope_name);
@@ -1570,6 +1606,55 @@ pub const OtelExporter = struct {
             self.allocator.destroy(record);
         }
         self.requests.deinit();
+    }
+
+    pub fn droppedCount(self: *const OtelExporter) u64 {
+        return self.dropped_records.load(.monotonic);
+    }
+
+    fn enqueueRecord(self: *OtelExporter, record: *RequestRecord) void {
+        self.export_mutex.lock();
+        if (self.shutting_down or self.export_count >= max_queued_records) {
+            self.export_mutex.unlock();
+            _ = self.dropped_records.fetchAdd(1, .monotonic);
+            record.deinit();
+            self.allocator.destroy(record);
+            return;
+        }
+        self.export_queue[self.export_tail] = record;
+        self.export_tail = (self.export_tail + 1) % max_queued_records;
+        self.export_count += 1;
+        self.export_cond.signal();
+        self.export_mutex.unlock();
+    }
+
+    fn exportWorkerMain(self: *OtelExporter) void {
+        while (true) {
+            self.export_mutex.lock();
+            while (self.export_count == 0 and !self.shutting_down) {
+                self.export_cond.wait(&self.export_mutex);
+            }
+            if (self.export_count == 0 and self.shutting_down) {
+                self.export_mutex.unlock();
+                break;
+            }
+            const record = self.export_queue[self.export_head];
+            self.export_head = (self.export_head + 1) % max_queued_records;
+            self.export_count -= 1;
+            self.export_mutex.unlock();
+
+            defer {
+                record.deinit();
+                self.allocator.destroy(record);
+            }
+
+            self.sendRecord(record) catch |err| {
+                slog.warn("otel_export_failed", &.{
+                    slog.Attr.string("error", @errorName(err)),
+                    slog.Attr.string("request_id", record.request_id),
+                });
+            };
+        }
     }
 
     fn appendHeader(self: *OtelExporter, name: []const u8, value: []const u8) !void {
@@ -1771,30 +1856,13 @@ pub const OtelExporter = struct {
         };
 
         if (export_ctx) |ctx| {
-            defer {
+            ctx.record.applyRequestEnd(ctx.end_event) catch |err| {
                 ctx.record.deinit();
                 self.allocator.destroy(ctx.record);
-            }
-
-            try ctx.record.applyRequestEnd(ctx.end_event);
-            var trace_buf: [32]u8 = undefined;
-            var span_buf: [16]u8 = undefined;
-            const trace_hex = formatBytesHex(ctx.record.trace_id[0..], trace_buf[0..]);
-            const span_hex = formatBytesHex(ctx.record.span_id[0..], span_buf[0..]);
-            slog.info("otel_export_attempt", &.{
-                slog.Attr.string("request_id", ctx.record.request_id),
-                slog.Attr.string("trace_id", trace_hex),
-                slog.Attr.string("span_id", span_hex),
-            });
-
-            self.sendRecord(ctx.record) catch |err| {
-                slog.warn("otel_export_failed", &.{
-                    slog.Attr.string("error", @errorName(err)),
-                    slog.Attr.string("request_id", ctx.record.request_id),
-                    slog.Attr.string("trace_id", trace_hex),
-                    slog.Attr.string("span_id", span_hex),
-                });
+                return err;
             };
+            // Non-blocking O(1) enqueue onto background exporter worker thread.
+            self.enqueueRecord(ctx.record);
         }
     }
 
@@ -1804,19 +1872,15 @@ pub const OtelExporter = struct {
         const alloc = arena.allocator();
 
         const payload = try buildPayload(alloc, self, record);
-        defer alloc.free(payload);
 
         const uri = try std.Uri.parse(self.endpoint);
-        var response_body = try std.ArrayList(u8).initCapacity(alloc, 0);
-        defer response_body.deinit(alloc);
+        var response_writer = std.Io.Writer.Allocating.init(alloc);
+        defer response_writer.deinit();
 
         const max_attempts: u8 = 3;
         var attempt: u8 = 0;
         while (attempt < max_attempts) : (attempt += 1) {
-            response_body.clearRetainingCapacity();
-            var list_writer = response_body.writer(alloc);
-            var bridge_buffer: [128]u8 = undefined;
-            var writer_adapter = list_writer.adaptToNewApi(bridge_buffer[0..]);
+            response_writer.clearRetainingCapacity();
 
             const fetch_result = self.client.fetch(.{
                 .location = .{ .uri = uri },
@@ -1824,7 +1888,7 @@ pub const OtelExporter = struct {
                 .payload = payload,
                 .extra_headers = self.headers.items,
                 .keep_alive = true,
-                .response_writer = &writer_adapter.new_interface,
+                .response_writer = &response_writer.writer,
             }) catch |err| {
                 slog.warn("otel_export_transport_error", &.{
                     slog.Attr.string("error", @errorName(err)),
@@ -1833,40 +1897,25 @@ pub const OtelExporter = struct {
                 });
 
                 if (attempt + 1 == max_attempts) return;
-                std.Thread.sleep(backoffForAttempt(attempt));
+                runtime_io.sleepNs(backoffForAttempt(attempt));
                 continue;
             };
-
-            writer_adapter.new_interface.flush() catch |flush_err| {
-                slog.warn("otel_export_response_flush_failed", &.{
-                    slog.Attr.string("error", @errorName(flush_err)),
-                    slog.Attr.string("request_id", record.request_id),
-                    slog.Attr.uint("attempt", attempt + 1),
-                });
-            };
-
-            if (writer_adapter.err) |write_err| {
-                slog.warn("otel_export_response_write_failed", &.{
-                    slog.Attr.string("error", @errorName(write_err)),
-                    slog.Attr.string("request_id", record.request_id),
-                    slog.Attr.uint("attempt", attempt + 1),
-                });
-            }
 
             const status = fetch_result.status;
             if (status.class() == .success or status == .accepted) {
                 return;
             }
 
+            const body_bytes = response_writer.written();
             const max_preview: usize = 256;
-            const preview = if (response_body.items.len > max_preview)
-                response_body.items[0..max_preview]
+            const preview = if (body_bytes.len > max_preview)
+                body_bytes[0..max_preview]
             else
-                response_body.items;
+                body_bytes;
 
             slog.warn("otel_export_non_success", &.{
                 slog.Attr.string("request_id", record.request_id),
-                slog.Attr.int("status", @as(i64, @intCast(@intFromEnum(status)))),
+                slog.Attr.int("status", @as(i64, @intCast(@backingInt(status)))),
                 slog.Attr.uint("attempt", attempt + 1),
                 slog.Attr.string("body_preview", preview),
             });
@@ -1875,12 +1924,12 @@ pub const OtelExporter = struct {
                 return;
             }
 
-            std.Thread.sleep(backoffForAttempt(attempt));
+            runtime_io.sleepNs(backoffForAttempt(attempt));
         }
     }
 
     fn isRetryableStatus(status: http.Status) bool {
-        const code = @intFromEnum(status);
+        const code = @backingInt(status);
         return status.class() == .server_error or code == 429;
     }
 
@@ -1899,31 +1948,31 @@ pub const OtelExporter = struct {
 };
 
 fn buildPayload(allocator: std.mem.Allocator, exporter: *const OtelExporter, record: *const RequestRecord) ![]u8 {
-    var buffer = try std.ArrayList(u8).initCapacity(allocator, 0);
-    errdefer buffer.deinit(allocator);
-    var writer = buffer.writer(allocator);
+    var out = try std.Io.Writer.Allocating.initCapacity(allocator, 512);
+    errdefer out.deinit();
+    const writer = &out.writer;
 
     try writer.writeAll("{\"resourceSpans\":[{");
 
     // Resource attributes
     try writer.writeAll("\"resource\":{\"attributes\":");
-    try writeAttributes(&writer, exporter.resource_attributes.items);
+    try writeAttributes(writer, exporter.resource_attributes.items);
     try writer.writeByte('}');
 
     try writer.writeAll(",\"scopeSpans\":[{");
     try writer.writeAll("\"scope\":{\"name\":");
-    try writeJsonString(&writer, exporter.scope_name);
+    try writeJsonString(writer, exporter.scope_name);
     try writer.writeAll(",\"version\":");
-    try writeJsonString(&writer, exporter.scope_version);
+    try writeJsonString(writer, exporter.scope_version);
     try writer.writeByte('}');
 
     try writer.writeAll(",\"spans\":[");
     var first_span = true;
     try writeSpanEntry(
-        &writer,
+        writer,
         record.trace_id,
         record.span_id,
-        null,
+        record.parent_span_id,
         .server,
         record.span_name,
         record.start_time_unix_ns,
@@ -1938,7 +1987,7 @@ fn buildPayload(allocator: std.mem.Allocator, exporter: *const OtelExporter, rec
     for (record.child_spans.items) |span| {
         if (!first_span) try writer.writeByte(',');
         try writeSpanEntry(
-            &writer,
+            writer,
             record.trace_id,
             span.span_id,
             span.parent_span_id,
@@ -1960,7 +2009,7 @@ fn buildPayload(allocator: std.mem.Allocator, exporter: *const OtelExporter, rec
     try writer.writeByte('}'); // close resourceSpan object
     try writer.writeByte(']'); // close resourceSpans array
     try writer.writeByte('}'); // close top-level object
-    return buffer.toOwnedSlice(allocator);
+    return out.toOwnedSlice();
 }
 
 fn writeSpanEntry(
@@ -2095,20 +2144,56 @@ fn spanKindString(kind: SpanKind) []const u8 {
     };
 }
 
+fn parseHexBytes(comptime len: usize, hex: []const u8) ?[len]u8 {
+    if (hex.len != len * 2) return null;
+    var out: [len]u8 = undefined;
+    var i: usize = 0;
+    while (i < len) : (i += 1) {
+        const hi = hexNibble(hex[i * 2]) orelse return null;
+        const lo = hexNibble(hex[i * 2 + 1]) orelse return null;
+        out[i] = (hi << 4) | lo;
+    }
+    if (std.mem.allEqual(u8, &out, 0)) return null;
+    return out;
+}
+
+fn hexNibble(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return null;
+}
+
+threadlocal var tls_otel_rng_seeded: bool = false;
+threadlocal var tls_otel_rng: std.Random.DefaultPrng = undefined;
+
+fn tlsOtelRandomBytes(out: []u8) void {
+    if (!tls_otel_rng_seeded) {
+        var seed: u64 = 0;
+        runtime_io.io().random(std.mem.asBytes(&seed));
+        if (seed == 0) seed = @as(u64, @intCast(runtime_io.monotonicNs() & 0xffffffff_ffffffff)) ^ 0x9e3779b97f4a7c15;
+        tls_otel_rng = std.Random.DefaultPrng.init(seed);
+        tls_otel_rng_seeded = true;
+    }
+    tls_otel_rng.random().bytes(out);
+}
+
 fn randomTraceId() [16]u8 {
     var bytes: [16]u8 = undefined;
-    std.crypto.random.bytes(bytes[0..]);
+    tlsOtelRandomBytes(bytes[0..]);
+    if (std.mem.allEqual(u8, &bytes, 0)) bytes[15] = 1;
     return bytes;
 }
 
 fn randomSpanId() [8]u8 {
     var bytes: [8]u8 = undefined;
-    std.crypto.random.bytes(bytes[0..]);
+    tlsOtelRandomBytes(bytes[0..]);
+    if (std.mem.allEqual(u8, &bytes, 0)) bytes[7] = 1;
     return bytes;
 }
 
 fn nowUnixNano() u64 {
-    const ms = std.time.milliTimestamp();
+    const ms = runtime_io.nowMs();
     return @as(u64, @intCast(ms)) * std.time.ns_per_ms;
 }
 
@@ -2125,7 +2210,7 @@ fn writeHexQuoted(writer: anytype, bytes: []const u8) !void {
 
 /// Parse a comma-separated list of headers like "key=value,foo=bar".
 pub fn parseHeaderList(allocator: std.mem.Allocator, raw: []const u8) ![]Header {
-    var list = std.ArrayListUnmanaged(Header){};
+    var list: std.ArrayList(Header) = .empty;
     var cleanup = true;
     defer if (cleanup) {
         for (list.items) |header| {

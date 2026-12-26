@@ -26,7 +26,8 @@ fn timerCallback(timer: *libuv.Timer) void {
 }
 
 test "libuv async and timer helpers execute" {
-    var loop = try libuv.Loop.init();
+    var loop: libuv.Loop = undefined;
+    try loop.initInPlace();
     defer loop.stop();
 
     var async = libuv.Async{};

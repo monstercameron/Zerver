@@ -1,14 +1,15 @@
 // src/zerver/plugins/file_watcher.zig
 /// Cross-platform file watcher for DLL hot reload
-/// Uses kqueue (macOS/BSD), inotify (Linux), and stub for Windows
+/// Uses kqueue (macOS/BSD), inotify (Linux), and directory snapshot polling (Windows)
 
 const std = @import("std");
 const builtin = @import("builtin");
+const runtime_io = @import("../runtime/io.zig");
 const slog = @import("../observability/slog.zig");
 
 pub const FileWatcher = struct {
     allocator: std.mem.Allocator,
-    watch_dir: std.fs.Dir,
+    watch_dir: std.Io.Dir,
     watch_path: []const u8,
     impl: Impl,
 
@@ -20,8 +21,9 @@ pub const FileWatcher = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator, watch_path: []const u8) !FileWatcher {
-        var dir = try std.fs.openDirAbsolute(watch_path, .{ .iterate = true });
-        errdefer dir.close();
+        const io = runtime_io.io();
+        var dir = try std.Io.Dir.openDirAbsolute(io, watch_path, .{ .iterate = true });
+        errdefer dir.close(io);
 
         const impl = try Impl.init(allocator, dir, watch_path);
 
@@ -40,7 +42,7 @@ pub const FileWatcher = struct {
 
     pub fn deinit(self: *FileWatcher) void {
         self.impl.deinit();
-        self.watch_dir.close();
+        self.watch_dir.close(runtime_io.io());
     }
 
     /// Check for file changes (non-blocking)
@@ -63,7 +65,7 @@ pub const FileWatcher = struct {
 const KqueueImpl = struct {
     allocator: std.mem.Allocator,
     kq: std.posix.fd_t,
-    watch_dir: std.fs.Dir,
+    watch_dir: std.Io.Dir,
     watch_dir_fd: std.posix.fd_t,
     watched_files: std.StringHashMap(WatchedFile),
 
@@ -72,13 +74,14 @@ const KqueueImpl = struct {
         name: []const u8,
     };
 
-    fn init(allocator: std.mem.Allocator, dir: std.fs.Dir, watch_path: []const u8) !KqueueImpl {
+    fn init(allocator: std.mem.Allocator, dir: std.Io.Dir, watch_path: []const u8) !KqueueImpl {
         _ = watch_path;
 
-        const kq = try std.posix.kqueue();
-        errdefer std.posix.close(kq);
+        const kq = std.c.kqueue();
+        if (kq < 0) return error.KqueueInitFailed;
+        errdefer _ = std.c.close(kq);
 
-        const dir_fd = dir.fd;
+        const dir_fd = dir.handle;
 
         var impl = KqueueImpl{
             .allocator = allocator,
@@ -88,19 +91,14 @@ const KqueueImpl = struct {
             .watched_files = std.StringHashMap(WatchedFile).init(allocator),
         };
 
-        // Watch the directory for new file events
         try impl.watchDirectory();
-
-        // Initial scan and setup watches on existing files
         try impl.scanAndWatch();
 
         return impl;
     }
 
     fn watchDirectory(self: *KqueueImpl) !void {
-        // Register kevent for directory VNODE changes
         var event: std.c.Kevent = undefined;
-        // NOTE_WRITE = directory modified (file created, deleted, renamed)
         const fflags: u32 = 0x0002; // NOTE_WRITE
 
         event.ident = @intCast(self.watch_dir_fd);
@@ -111,7 +109,8 @@ const KqueueImpl = struct {
         event.udata = 0;
 
         const changelist = [_]std.c.Kevent{event};
-        _ = try std.posix.kevent(self.kq, &changelist, &[0]std.c.Kevent{}, null);
+        const rc = std.c.kevent(self.kq, &changelist, 1, undefined, 0, null);
+        if (rc < 0) return error.KeventFailed;
 
         slog.debug("Added directory watch", &.{
             slog.Attr.int("fd", self.watch_dir_fd),
@@ -121,20 +120,20 @@ const KqueueImpl = struct {
     fn deinit(self: *KqueueImpl) void {
         var iter = self.watched_files.valueIterator();
         while (iter.next()) |file| {
-            std.posix.close(file.fd);
+            _ = std.c.close(file.fd);
             self.allocator.free(file.name);
         }
         self.watched_files.deinit();
-        std.posix.close(self.kq);
+        _ = std.c.close(self.kq);
     }
 
     fn scanAndWatch(self: *KqueueImpl) !void {
+        const io = runtime_io.io();
         var iter = self.watch_dir.iterate();
-        while (try iter.next()) |entry| {
+        while (try iter.next(io)) |entry| {
             if (entry.kind != .file) continue;
             if (!isDLLFile(entry.name)) continue;
 
-            // Check if already watching
             if (self.watched_files.contains(entry.name)) continue;
 
             try self.addWatch(entry.name);
@@ -142,11 +141,10 @@ const KqueueImpl = struct {
     }
 
     fn addWatch(self: *KqueueImpl, filename: []const u8) !void {
-        const file = try self.watch_dir.openFile(filename, .{});
+        const file = try self.watch_dir.openFile(runtime_io.io(), filename, .{});
         const fd = file.handle;
-        errdefer std.posix.close(fd);
+        errdefer _ = std.c.close(fd);
 
-        // Register kevent for VNODE changes
         var event: std.c.Kevent = undefined;
         const fflags: u32 = 0x0002 | 0x0001 | 0x0010; // NOTE_WRITE | NOTE_DELETE | NOTE_RENAME
 
@@ -158,7 +156,8 @@ const KqueueImpl = struct {
         event.udata = 0;
 
         const changelist = [_]std.c.Kevent{event};
-        _ = try std.posix.kevent(self.kq, &changelist, &[0]std.c.Kevent{}, null);
+        const rc = std.c.kevent(self.kq, &changelist, 1, undefined, 0, null);
+        if (rc < 0) return error.KeventFailed;
 
         const name_copy = try self.allocator.dupe(u8, filename);
         errdefer self.allocator.free(name_copy);
@@ -175,42 +174,29 @@ const KqueueImpl = struct {
     }
 
     fn poll(self: *KqueueImpl) !?[]const u8 {
-        // Check for new files
         try self.scanAndWatch();
 
-        // Non-blocking check for events
         var eventlist: [1]std.c.Kevent = undefined;
-        const timeout = std.posix.timespec{ .sec = 0, .nsec = 0 };
+        const timeout = std.c.timespec{ .sec = 0, .nsec = 0 };
 
-        const n = try std.posix.kevent(
-            self.kq,
-            &[_]std.c.Kevent{},
-            &eventlist,
-            &timeout,
-        );
-
+        const n = std.c.kevent(self.kq, undefined, 0, &eventlist, 1, &timeout);
+        if (n < 0) return error.KeventFailed;
         if (n == 0) return null;
 
         return try self.handleEvent(&eventlist[0]);
     }
 
     fn wait(self: *KqueueImpl, timeout_ms: u32) !?[]const u8 {
-        // Check for new files first
         try self.scanAndWatch();
 
         var eventlist: [1]std.c.Kevent = undefined;
-        const timeout = std.os.timespec{
-            .tv_sec = @intCast(timeout_ms / 1000),
-            .tv_nsec = @intCast((timeout_ms % 1000) * 1_000_000),
+        const timeout = std.c.timespec{
+            .sec = @intCast(timeout_ms / 1000),
+            .nsec = @intCast((timeout_ms % 1000) * 1_000_000),
         };
 
-        const n = try std.posix.kevent(
-            self.kq,
-            &[_]std.c.Kevent{},
-            &eventlist,
-            &timeout,
-        );
-
+        const n = std.c.kevent(self.kq, undefined, 0, &eventlist, 1, &timeout);
+        if (n < 0) return error.KeventFailed;
         if (n == 0) return null;
 
         return try self.handleEvent(&eventlist[0]);
@@ -219,21 +205,15 @@ const KqueueImpl = struct {
     fn handleEvent(self: *KqueueImpl, event: *const std.c.Kevent) !?[]const u8 {
         const fd: std.posix.fd_t = @intCast(event.ident);
 
-        // Check if this is a directory event
         if (fd == self.watch_dir_fd) {
             slog.debug("Directory changed, rescanning for new files", &.{
                 slog.Attr.int("fflags", @intCast(event.fflags)),
             });
 
-            // Rescan directory to pick up new/modified files
             try self.scanAndWatch();
-
-            // Return a generic signal that directory changed
-            // The next poll() will catch actual file changes
             return null;
         }
 
-        // Find which file this fd belongs to
         var iter = self.watched_files.iterator();
         while (iter.next()) |entry| {
             if (entry.value_ptr.fd == fd) {
@@ -244,13 +224,14 @@ const KqueueImpl = struct {
                     slog.Attr.int("fflags", @intCast(event.fflags)),
                 });
 
-                // If deleted/renamed, remove from watch list
                 if (event.fflags & 0x0001 != 0 or // NOTE_DELETE
                     event.fflags & 0x0010 != 0) // NOTE_RENAME
                 {
                     const name_copy = try self.allocator.dupe(u8, filename);
-                    std.posix.close(fd);
+                    _ = std.c.close(fd);
+                    const key = entry.key_ptr.*;
                     _ = self.watched_files.remove(filename);
+                    self.allocator.free(key);
                     return name_copy;
                 }
 
@@ -272,25 +253,27 @@ const InotifyImpl = struct {
     watch_fd: std.posix.fd_t,
     watch_path: []const u8,
 
-    fn init(allocator: std.mem.Allocator, dir: std.fs.Dir, watch_path: []const u8) !InotifyImpl {
+    fn init(allocator: std.mem.Allocator, dir: std.Io.Dir, watch_path: []const u8) !InotifyImpl {
         _ = dir;
 
-        const inotify_fd = try std.os.inotify_init1(std.os.linux.IN.CLOEXEC);
-        errdefer std.posix.close(inotify_fd);
+        const rc = std.os.linux.inotify_init1(std.os.linux.IN.CLOEXEC | std.os.linux.IN.NONBLOCK);
+        const err = std.os.linux.errno(rc);
+        if (err != .SUCCESS) return error.InotifyInitFailed;
+        const inotify_fd: std.posix.fd_t = @intCast(rc);
+        errdefer _ = std.os.linux.close(inotify_fd);
 
-        // Watch directory for modifications
+        const path_z = try std.posix.toPosixPath(watch_path);
         const mask = std.os.linux.IN.MODIFY |
             std.os.linux.IN.CREATE |
             std.os.linux.IN.DELETE |
             std.os.linux.IN.MOVED_TO;
 
-        const watch_fd = try std.os.inotify_add_watch(
-            inotify_fd,
-            watch_path,
-            mask,
-        );
+        const wd_rc = std.os.linux.inotify_add_watch(inotify_fd, &path_z, mask);
+        const wd_err = std.os.linux.errno(wd_rc);
+        if (wd_err != .SUCCESS) return error.InotifyAddWatchFailed;
+        const watch_fd: std.posix.fd_t = @intCast(wd_rc);
 
-        slog.debug("inotify watch added", .{
+        slog.debug("inotify watch added", &.{
             slog.Attr.string("path", watch_path),
             slog.Attr.int("watch_fd", watch_fd),
         });
@@ -304,7 +287,7 @@ const InotifyImpl = struct {
     }
 
     fn deinit(self: *InotifyImpl) void {
-        std.posix.close(self.inotify_fd);
+        _ = std.os.linux.close(self.inotify_fd);
     }
 
     fn poll(self: *InotifyImpl) !?[]const u8 {
@@ -320,19 +303,18 @@ const InotifyImpl = struct {
 
         const len = blk: {
             if (blocking) {
-                var fds = [_]std.os.pollfd{.{
+                var fds = [_]std.posix.pollfd{.{
                     .fd = self.inotify_fd,
-                    .events = std.os.POLL.IN,
+                    .events = std.posix.POLL.IN,
                     .revents = 0,
                 }};
 
-                const ready = try std.os.poll(&fds, @intCast(timeout_ms));
-                if (ready == 0) return null; // Timeout
+                const ready = try std.posix.poll(&fds, @intCast(timeout_ms));
+                if (ready == 0) return null;
 
-                break :blk try std.os.read(self.inotify_fd, &buf);
+                break :blk try std.posix.read(self.inotify_fd, &buf);
             } else {
-                // Non-blocking
-                break :blk std.os.read(self.inotify_fd, &buf) catch |err| {
+                break :blk std.posix.read(self.inotify_fd, &buf) catch |err| {
                     if (err == error.WouldBlock) return null;
                     return err;
                 };
@@ -341,7 +323,6 @@ const InotifyImpl = struct {
 
         if (len == 0) return null;
 
-        // Parse inotify event
         const event = @as(*const std.os.linux.inotify_event, @ptrCast(&buf[0]));
         const name_len = event.len;
 
@@ -353,9 +334,9 @@ const InotifyImpl = struct {
 
         if (!isDLLFile(filename)) return null;
 
-        slog.debug("inotify event", .{
+        slog.debug("inotify event", &.{
             slog.Attr.string("file", filename),
-            slog.Attr.int("mask", event.mask),
+            slog.Attr.int("mask", @intCast(event.mask)),
         });
 
         return try self.allocator.dupe(u8, filename);
@@ -363,39 +344,134 @@ const InotifyImpl = struct {
 };
 
 // ============================================================================
-// Windows stub implementation
+// Windows implementation (directory snapshot polling over std.Io.Dir)
 // ============================================================================
 
 const WindowsImpl = struct {
     allocator: std.mem.Allocator,
+    watch_dir: std.Io.Dir,
+    snapshots: std.StringHashMap(FileSnapshot),
 
-    fn init(allocator: std.mem.Allocator, dir: std.fs.Dir, watch_path: []const u8) !WindowsImpl {
-        _ = dir;
+    const FileSnapshot = struct {
+        mtime_ns: i128,
+        size: u64,
+    };
+
+    fn init(allocator: std.mem.Allocator, dir: std.Io.Dir, watch_path: []const u8) !WindowsImpl {
         _ = watch_path;
 
-        slog.warn("FileWatcher not yet implemented for Windows", .{});
-
-        return WindowsImpl{
+        var impl = WindowsImpl{
             .allocator = allocator,
+            .watch_dir = dir,
+            .snapshots = std.StringHashMap(FileSnapshot).init(allocator),
         };
+        errdefer impl.deinit();
+
+        const io = runtime_io.io();
+        var iter = impl.watch_dir.iterate();
+        while (try iter.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (!isDLLFile(entry.name)) continue;
+
+            const stat = impl.watch_dir.statFile(io, entry.name, .{}) catch continue;
+            const name_copy = try allocator.dupe(u8, entry.name);
+            errdefer allocator.free(name_copy);
+
+            try impl.snapshots.put(name_copy, .{
+                .mtime_ns = stat.mtime.nanoseconds,
+                .size = stat.size,
+            });
+        }
+
+        return impl;
     }
 
     fn deinit(self: *WindowsImpl) void {
-        _ = self;
-        // TODO: Implement Windows ReadDirectoryChangesW
+        var iter = self.snapshots.keyIterator();
+        while (iter.next()) |key| {
+            self.allocator.free(key.*);
+        }
+        self.snapshots.deinit();
     }
 
     fn poll(self: *WindowsImpl) !?[]const u8 {
-        _ = self;
-        // TODO: Implement Windows polling
+        const io = runtime_io.io();
+
+        var seen = std.StringHashMap(void).init(self.allocator);
+        defer {
+            var seen_it = seen.keyIterator();
+            while (seen_it.next()) |key| {
+                self.allocator.free(key.*);
+            }
+            seen.deinit();
+        }
+
+        var iter = self.watch_dir.iterate();
+        while (try iter.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (!isDLLFile(entry.name)) continue;
+
+            const stat = self.watch_dir.statFile(io, entry.name, .{}) catch continue;
+            const snap = FileSnapshot{
+                .mtime_ns = stat.mtime.nanoseconds,
+                .size = stat.size,
+            };
+
+            const seen_key = try self.allocator.dupe(u8, entry.name);
+            errdefer self.allocator.free(seen_key);
+            try seen.put(seen_key, {});
+
+            if (self.snapshots.getPtr(entry.name)) |existing| {
+                if (existing.mtime_ns != snap.mtime_ns or existing.size != snap.size) {
+                    existing.* = snap;
+                    slog.debug("File modified", &.{
+                        slog.Attr.string("file", entry.name),
+                    });
+                    return try self.allocator.dupe(u8, entry.name);
+                }
+            } else {
+                const name_copy = try self.allocator.dupe(u8, entry.name);
+                errdefer self.allocator.free(name_copy);
+                try self.snapshots.put(name_copy, snap);
+                slog.debug("File created", &.{
+                    slog.Attr.string("file", entry.name),
+                });
+                return try self.allocator.dupe(u8, entry.name);
+            }
+        }
+
+        // Detect deleted files and remove them so recreation triggers a new event.
+        var snap_iter = self.snapshots.iterator();
+        while (snap_iter.next()) |entry| {
+            if (!seen.contains(entry.key_ptr.*)) {
+                const key = entry.key_ptr.*;
+                const name_copy = try self.allocator.dupe(u8, key);
+                _ = self.snapshots.remove(key);
+                self.allocator.free(key);
+                slog.debug("File deleted", &.{
+                    slog.Attr.string("file", name_copy),
+                });
+                return name_copy;
+            }
+        }
+
         return null;
     }
 
     fn wait(self: *WindowsImpl, timeout_ms: u32) !?[]const u8 {
-        _ = self;
-        _ = timeout_ms;
-        // TODO: Implement Windows waiting with ReadDirectoryChangesW
-        return null;
+        const poll_interval_ms: u64 = 50;
+        const start_ms = runtime_io.monotonicMs();
+        const deadline_ms = start_ms + @as(i64, @intCast(timeout_ms));
+
+        while (true) {
+            if (try self.poll()) |changed| {
+                return changed;
+            }
+            const now_ms = runtime_io.monotonicMs();
+            if (now_ms >= deadline_ms) return null;
+            const remaining: u64 = @intCast(deadline_ms - now_ms);
+            runtime_io.sleepMs(@min(remaining, poll_interval_ms));
+        }
     }
 };
 
@@ -415,45 +491,41 @@ fn isDLLFile(filename: []const u8) bool {
 
 test "FileWatcher - basic init" {
     const testing = std.testing;
+    const io = runtime_io.io();
 
-    // Create temp directory
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(tmp_path);
 
     var watcher = try FileWatcher.init(testing.allocator, tmp_path);
     defer watcher.deinit();
 
-    // Should not detect changes immediately
     const result = try watcher.poll();
     try testing.expect(result == null);
 }
 
 test "FileWatcher - detect new file" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const testing = std.testing;
+    const io = runtime_io.io();
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(tmp_path);
 
     var watcher = try FileWatcher.init(testing.allocator, tmp_path);
     defer watcher.deinit();
 
-    // Create a .so file
-    const file = try tmp.dir.createFile("test.so", .{});
-    file.close();
+    const file = try tmp.dir.createFile(io, "test.so", .{});
+    file.close(io);
 
-    // Give filesystem time to propagate
-    std.time.sleep(100 * std.time.ns_per_ms);
+    runtime_io.sleepMs(100);
 
-    // Should detect the new file
     const result = try watcher.poll();
+    try testing.expect(result != null);
     if (result) |filename| {
         defer testing.allocator.free(filename);
         try testing.expectEqualStrings("test.so", filename);
@@ -461,169 +533,140 @@ test "FileWatcher - detect new file" {
 }
 
 test "FileWatcher - ignore non-DLL files" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const testing = std.testing;
+    const io = runtime_io.io();
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(tmp_path);
 
     var watcher = try FileWatcher.init(testing.allocator, tmp_path);
     defer watcher.deinit();
 
-    // Create a non-DLL file
-    const file = try tmp.dir.createFile("test.txt", .{});
-    file.close();
+    const file = try tmp.dir.createFile(io, "test.txt", .{});
+    file.close(io);
 
-    std.time.sleep(100 * std.time.ns_per_ms);
+    runtime_io.sleepMs(100);
 
-    // Should not detect non-DLL files
     const result = try watcher.poll();
     try testing.expect(result == null);
 }
 
 test "FileWatcher - detect file modification" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const testing = std.testing;
+    const io = runtime_io.io();
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(tmp_path);
 
-    // Create a .dylib file first
-    const file1 = try tmp.dir.createFile("test.dylib", .{});
-    try file1.writeAll("initial content");
-    file1.close();
+    const file1 = try tmp.dir.createFile(io, "test.dylib", .{});
+    try file1.writeStreamingAll(io, "initial content");
+    file1.close(io);
 
-    // Initialize watcher after file exists
     var watcher = try FileWatcher.init(testing.allocator, tmp_path);
     defer watcher.deinit();
 
-    // Give it time to set up watches
-    std.time.sleep(200 * std.time.ns_per_ms);
-
-    // Poll to clear any initial events
+    runtime_io.sleepMs(200);
     _ = try watcher.poll();
 
-    // Modify the file
-    const file2 = try tmp.dir.openFile("test.dylib", .{ .mode = .write_only });
-    try file2.writeAll("modified content");
-    file2.close();
+    const file2 = try tmp.dir.openFile(io, "test.dylib", .{ .mode = .write_only });
+    try file2.writeStreamingAll(io, "modified content - longer");
+    file2.close(io);
 
-    // Give filesystem time to propagate
-    std.time.sleep(200 * std.time.ns_per_ms);
+    runtime_io.sleepMs(200);
 
-    // Should detect the modification
     const result = try watcher.poll();
+    try testing.expect(result != null);
     if (result) |filename| {
         defer testing.allocator.free(filename);
         try testing.expectEqualStrings("test.dylib", filename);
-    } else {
-        try testing.expect(false); // Should have detected change
     }
 }
 
 test "FileWatcher - detect file delete and recreate (rebuild scenario)" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const testing = std.testing;
+    const io = runtime_io.io();
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(tmp_path);
 
-    // Create initial file
-    const file1 = try tmp.dir.createFile("rebuild.so", .{});
-    try file1.writeAll("version 1");
-    file1.close();
+    const file1 = try tmp.dir.createFile(io, "rebuild.so", .{});
+    try file1.writeStreamingAll(io, "version 1");
+    file1.close(io);
 
     var watcher = try FileWatcher.init(testing.allocator, tmp_path);
     defer watcher.deinit();
 
-    // Give it time to set up watches
-    std.time.sleep(200 * std.time.ns_per_ms);
-
-    // Clear any initial events
+    runtime_io.sleepMs(200);
     _ = try watcher.poll();
 
-    // Simulate rebuild: delete then recreate
-    try tmp.dir.deleteFile("rebuild.so");
-    std.time.sleep(100 * std.time.ns_per_ms);
+    try tmp.dir.deleteFile(io, "rebuild.so");
+    runtime_io.sleepMs(100);
 
-    // Should detect deletion
     const delete_result = try watcher.poll();
     if (delete_result) |filename| {
         defer testing.allocator.free(filename);
         try testing.expectEqualStrings("rebuild.so", filename);
     }
 
-    // Recreate the file (like a build process would)
-    const file2 = try tmp.dir.createFile("rebuild.so", .{});
-    try file2.writeAll("version 2");
-    file2.close();
+    const file2 = try tmp.dir.createFile(io, "rebuild.so", .{});
+    try file2.writeStreamingAll(io, "version 2");
+    file2.close(io);
 
-    std.time.sleep(200 * std.time.ns_per_ms);
+    runtime_io.sleepMs(200);
 
-    // Should detect the new file
     const create_result = try watcher.poll();
+    try testing.expect(create_result != null);
     if (create_result) |filename| {
         defer testing.allocator.free(filename);
         try testing.expectEqualStrings("rebuild.so", filename);
-    } else {
-        // This is the bug we're fixing - new file isn't detected
-        try testing.expect(false);
     }
 }
 
 test "FileWatcher - multiple rapid changes" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-
     const testing = std.testing;
+    const io = runtime_io.io();
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const tmp_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(tmp_path);
 
     var watcher = try FileWatcher.init(testing.allocator, tmp_path);
     defer watcher.deinit();
 
-    std.time.sleep(100 * std.time.ns_per_ms);
+    runtime_io.sleepMs(100);
 
-    // Create multiple files rapidly
-    const file1 = try tmp.dir.createFile("test1.so", .{});
-    file1.close();
-    const file2 = try tmp.dir.createFile("test2.dylib", .{});
-    file2.close();
-    const file3 = try tmp.dir.createFile("test3.dll", .{});
-    file3.close();
+    const file1 = try tmp.dir.createFile(io, "test1.so", .{});
+    file1.close(io);
+    const file2 = try tmp.dir.createFile(io, "test2.dylib", .{});
+    file2.close(io);
+    const file3 = try tmp.dir.createFile(io, "test3.dll", .{});
+    file3.close(io);
 
-    std.time.sleep(200 * std.time.ns_per_ms);
+    runtime_io.sleepMs(200);
 
-    // Should detect at least one change
-    var detected_files = std.ArrayList([]const u8).init(testing.allocator);
+    var detected_files: std.ArrayList([]const u8) = .empty;
     defer {
         for (detected_files.items) |f| testing.allocator.free(f);
-        detected_files.deinit();
+        detected_files.deinit(testing.allocator);
     }
 
-    // Poll multiple times to catch all events
     for (0..5) |_| {
         if (try watcher.poll()) |filename| {
-            try detected_files.append(filename);
+            try detected_files.append(testing.allocator, filename);
         }
-        std.time.sleep(50 * std.time.ns_per_ms);
+        runtime_io.sleepMs(50);
     }
 
-    // Should have detected at least one file
     try testing.expect(detected_files.items.len > 0);
 }

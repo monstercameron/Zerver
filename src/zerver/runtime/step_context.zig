@@ -21,6 +21,7 @@ const types = @import("../core/types.zig");
 const ctx_module = @import("../core/ctx.zig");
 const telemetry = @import("../observability/telemetry.zig");
 const compute_budget = @import("./compute_budget.zig");
+const runtime_io = @import("io.zig");
 
 /// Current state of step execution
 pub const ExecutionState = enum {
@@ -69,7 +70,7 @@ pub const StepExecutionContext = struct {
 
     // Effect results (populated as effects complete)
     effect_results: std.AutoHashMap(u32, EffectCompletion),
-    effect_results_mutex: std.Thread.Mutex,
+    effect_results_mutex: runtime_io.Mutex,
 
     // Synchronization for effect completion
     outstanding_effects: std.atomic.Value(usize),
@@ -100,7 +101,7 @@ pub const StepExecutionContext = struct {
         telemetry_ctx: ?*telemetry.Telemetry,
     ) !*StepExecutionContext {
         const self = try allocator.create(StepExecutionContext);
-        const now_ms = std.time.milliTimestamp();
+        const now_ms = runtime_io.nowMs();
         self.* = .{
             .allocator = allocator,
             .request_ctx = request_ctx,
@@ -153,7 +154,7 @@ pub const StepExecutionContext = struct {
     /// Advance to next step
     pub fn advanceStep(self: *StepExecutionContext) void {
         self.current_step_index += 1;
-        self.last_activity_ms = std.time.milliTimestamp();
+        self.last_activity_ms = runtime_io.nowMs();
     }
 
     /// Park step for I/O (called when step returns Need)
@@ -166,7 +167,7 @@ pub const StepExecutionContext = struct {
         self.parked_need = need;
         self.parked_continuation = need.continuation;
         self.need_sequence = need_seq;
-        self.last_activity_ms = std.time.milliTimestamp();
+        self.last_activity_ms = runtime_io.nowMs();
 
         // Initialize join state
         self.join_mode = need.mode;
@@ -191,7 +192,7 @@ pub const StepExecutionContext = struct {
         try self.effect_results.put(token, .{
             .result = result,
             .required = required,
-            .completed_at_ms = std.time.milliTimestamp(),
+            .completed_at_ms = runtime_io.nowMs(),
         });
 
         _ = self.completed_effects.fetchAdd(1, .seq_cst);
@@ -205,7 +206,7 @@ pub const StepExecutionContext = struct {
             }
         }
 
-        self.last_activity_ms = std.time.milliTimestamp();
+        self.last_activity_ms = runtime_io.nowMs();
     }
 
     /// Check if ready to resume (based on join strategy)
@@ -224,7 +225,7 @@ pub const StepExecutionContext = struct {
     /// Mark as ready for continuation
     pub fn markReadyForResume(self: *StepExecutionContext) void {
         self.state = .resuming;
-        self.last_activity_ms = std.time.milliTimestamp();
+        self.last_activity_ms = runtime_io.nowMs();
     }
 
     /// Get effect result by token
@@ -242,24 +243,24 @@ pub const StepExecutionContext = struct {
     pub fn completeSuccess(self: *StepExecutionContext, response: types.Response) void {
         self.state = .completed;
         self.response = response;
-        self.last_activity_ms = std.time.milliTimestamp();
+        self.last_activity_ms = runtime_io.nowMs();
     }
 
     /// Fail request
     pub fn completeFailed(self: *StepExecutionContext, err: types.Error) void {
         self.state = .failed;
         self.error_result = err;
-        self.last_activity_ms = std.time.milliTimestamp();
+        self.last_activity_ms = runtime_io.nowMs();
     }
 
     /// Get age in milliseconds
     pub fn ageMs(self: *StepExecutionContext) i64 {
-        return std.time.milliTimestamp() - self.created_at_ms;
+        return runtime_io.nowMs() - self.created_at_ms;
     }
 
     /// Get idle time in milliseconds
     pub fn idleMs(self: *StepExecutionContext) i64 {
-        return std.time.milliTimestamp() - self.last_activity_ms;
+        return runtime_io.nowMs() - self.last_activity_ms;
     }
 };
 
@@ -281,36 +282,6 @@ fn countRequiredEffects(effects: []const types.Effect) usize {
 
 fn isEffectRequired(effect: types.Effect) bool {
     return switch (effect) {
-        .http_get => |e| e.required,
-        .http_post => |e| e.required,
-        .http_put => |e| e.required,
-        .http_delete => |e| e.required,
-        .http_head => |e| e.required,
-        .http_options => |e| e.required,
-        .http_trace => |e| e.required,
-        .http_connect => |e| e.required,
-        .http_patch => |e| e.required,
-        .tcp_connect => |e| e.required,
-        .tcp_send => |e| e.required,
-        .tcp_receive => |e| e.required,
-        .tcp_send_receive => |e| e.required,
-        .tcp_close => |e| e.required,
-        .grpc_unary_call => |e| e.required,
-        .grpc_server_stream => |e| e.required,
-        .websocket_connect => |e| e.required,
-        .websocket_send => |e| e.required,
-        .websocket_receive => |e| e.required,
-        .db_get => |e| e.required,
-        .db_put => |e| e.required,
-        .db_del => |e| e.required,
-        .db_query => |e| e.required,
-        .db_scan => |e| e.required,
-        .file_json_read => |e| e.required,
-        .file_json_write => |e| e.required,
-        .compute_task => |e| e.required,
-        .accelerator_task => |e| e.required,
-        .kv_cache_get => |e| e.required,
-        .kv_cache_set => |e| e.required,
-        .kv_cache_delete => |e| e.required,
+        inline else => |e| e.required,
     };
 }

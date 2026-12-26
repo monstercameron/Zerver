@@ -47,7 +47,7 @@ const StatementState = struct {
     allocator: std.mem.Allocator,
     connection: *ConnectionState,
     stmt: *ffi.sqlite3_stmt,
-    bound: std.ArrayListUnmanaged(BoundSlot),
+    bound: std.ArrayList(BoundSlot),
 };
 
 fn connect(allocator: std.mem.Allocator, options: db.ConnectOptions) db.Error!db.ConnectionHandle {
@@ -110,7 +110,7 @@ fn prepare(allocator: std.mem.Allocator, handle: db.ConnectionHandle, sql: []con
         .allocator = allocator,
         .connection = connection,
         .stmt = stmt_ptr.?,
-        .bound = .{},
+        .bound = .empty,
     };
 
     return @as(db.StatementHandle, @ptrCast(state));

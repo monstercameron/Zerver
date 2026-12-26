@@ -1,32 +1,150 @@
 // src/zerver/impure/executor.zig
-/// Executor: MVP blocking engine for executing effects and continuations.
-///
-/// The executor implements step-based orchestration:
-/// 1. Call a step function
-/// 2. If it returns Need, execute effects synchronously
-/// 3. Call the continuation with the results
-/// 4. Repeat until Done or Fail
-///
-/// MVP executes all effects sequentially, even when mode=Parallel.
-/// Trace semantics are preserved for Phase-2 migration.
+/// Executor: orchestrates step functions, effects, retries, circuit breakers,
+/// join strategies, and LIFO saga compensations across both synchronous and
+/// reactor-backed parallel execution modes.
 const std = @import("std");
 const types = @import("../core/types.zig");
 const ctx_module = @import("../core/ctx.zig");
+const circuit_breaker = @import("../core/circuit_breaker.zig");
 const slog = @import("../observability/slog.zig");
 const telemetry = @import("../observability/telemetry.zig");
 const runtime_global = @import("../runtime/global.zig");
 const effectors = @import("../runtime/reactor/effectors.zig");
 const reactor_join = @import("../runtime/reactor/join.zig");
 const reactor_jobs = @import("../runtime/reactor/job_system.zig");
+const reactor_saga = @import("../runtime/reactor/saga.zig");
 const reactor_task_system = @import("../runtime/reactor/task_system.zig");
+const runtime_io = @import("../runtime/io.zig");
 
 pub const EffectResult = types.EffectResult;
 
 pub const ExecutionMode = enum {
-    Synchronous, // Block on each effect
-    Async, // Phase-2: async/await
+    Synchronous,
+    Async,
 };
 
+threadlocal var tls_jitter_rng_init: bool = false;
+threadlocal var tls_jitter_rng: std.Random.DefaultPrng = undefined;
+
+fn nextJitterRandom() std.Random {
+    if (!tls_jitter_rng_init) {
+        var seed_bytes: [8]u8 = undefined;
+        runtime_io.io().random(&seed_bytes);
+        tls_jitter_rng = std.Random.DefaultPrng.init(std.mem.readInt(u64, &seed_bytes, .little));
+        tls_jitter_rng_init = true;
+    }
+    return tls_jitter_rng.random();
+}
+
+fn ctxSlotLookup(user_ctx: *anyopaque, slot_id: u32) ?[]const u8 {
+    const ctx_base: *ctx_module.CtxBase = @ptrCast(@alignCast(user_ctx));
+    return ctx_base.slotGetString(slot_id) catch null;
+}
+
+const cb_failure_threshold: u32 = 5;
+const cb_success_threshold: u32 = 2;
+const cb_timeout_ms: u32 = 30_000;
+
+fn checkCircuitBreaker(pool: ?*circuit_breaker.CircuitBreakerPool, target: []const u8) ?*circuit_breaker.CircuitBreaker {
+    const cb_pool = pool orelse return null;
+    if (target.len == 0) return null;
+    return cb_pool.get(target, cb_failure_threshold, cb_success_threshold, cb_timeout_ms) catch null;
+}
+
+fn circuitBreakerOpenResult(target: []const u8) types.EffectResult {
+    return .{ .failure = .{
+        .kind = types.ErrorCode.ServiceUnavailable,
+        .ctx = .{ .what = "circuit_breaker", .key = target },
+    } };
+}
+
+fn recordSagaCompensations(allocator: std.mem.Allocator, compensations: []const types.Compensation) !reactor_saga.SagaLog {
+    var log = reactor_saga.SagaLog.init(allocator);
+    errdefer log.deinit();
+    for (compensations) |comp| {
+        try log.record(comp);
+    }
+    return log;
+}
+
+fn runSagaRollbacks(
+    exec: *Executor,
+    saga_log: *reactor_saga.SagaLog,
+    ctx_base: *ctx_module.CtxBase,
+    dispatcher: ?*effectors.EffectDispatcher,
+    effect_context: ?effectors.Context,
+    need_sequence: usize,
+) void {
+    while (saga_log.pop()) |comp| {
+        if (comp.trigger != .on_failure) continue;
+
+        const eff = comp.effect;
+        const kind = @tagName(eff);
+        const token = effectToken(eff);
+        const timeout_ms = effectTimeout(eff);
+        const target = effectTarget(eff);
+
+        const seq = if (exec.telemetry_ctx) |t|
+            t.effectStart(.{
+                .kind = kind,
+                .token = token,
+                .required = false,
+                .mode = .Sequential,
+                .join = .all,
+                .timeout_ms = timeout_ms,
+                .target = target,
+                .need_sequence = need_sequence,
+            })
+        else
+            0;
+
+        var res: types.EffectResult = undefined;
+        var handled = false;
+        if (dispatcher) |d| {
+            if (effect_context) |base_ctx| {
+                var ec = base_ctx;
+                ec.slot_lookup = ctxSlotLookup;
+                ec.user_context = ctx_base;
+                if (d.dispatch(&ec, eff)) |r| {
+                    res = r;
+                    handled = true;
+                } else |_| {}
+            }
+        }
+        if (!handled) {
+            res = exec.effect_handler(&eff, .{ .timeout_ms = timeout_ms }) catch types.EffectResult{
+                .failure = .{
+                    .kind = types.ErrorCode.UpstreamUnavailable,
+                    .ctx = .{ .what = "saga_compensation", .key = kind },
+                },
+            };
+        }
+
+        const is_success = res == .success;
+        const err_ctx: ?types.ErrorCtx = if (res == .failure) res.failure.ctx else null;
+        const bytes_len: ?usize = if (res == .success) res.success.bytes.len else null;
+
+        if (exec.telemetry_ctx) |t| {
+            t.effectEnd(.{
+                .sequence = seq,
+                .need_sequence = need_sequence,
+                .kind = kind,
+                .token = token,
+                .required = false,
+                .success = is_success,
+                .bytes_len = bytes_len,
+                .error_ctx = err_ctx,
+            });
+        }
+
+        res.deinit();
+    }
+}
+
+/// Ref-counted heap-allocated runner for parallel reactor Needs.
+/// Wakes as soon as `join_state` reaches a terminal state (`.success`/`.failure`),
+/// while late-completing detached straggler jobs safely free their own result
+/// and decrement `ref_count` without touching caller memory or causing UAF.
 const ReactorNeedRunner = struct {
     const Completion = struct {
         result: types.EffectResult,
@@ -46,140 +164,102 @@ const ReactorNeedRunner = struct {
     };
 
     allocator: std.mem.Allocator,
-    executor: *Executor,
-    ctx_base: *ctx_module.CtxBase,
-    need: types.Need,
-    depth: usize,
-    need_sequence: usize,
+    arena: std.heap.ArenaAllocator,
+    effect_handler: types.EffectHandlerFn,
+    circuit_breakers: ?*circuit_breaker.CircuitBreakerPool,
     dispatcher: *effectors.EffectDispatcher,
     effect_context: effectors.Context,
     effector_jobs: *reactor_jobs.JobSystem,
     task_system: ?*reactor_task_system.TaskSystem,
     telemetry_ctx: ?*telemetry.Telemetry,
-    results: std.AutoHashMap(u32, Completion) = undefined,
-    mutex: std.Thread.Mutex = .{},
-    cond: std.Thread.Condition = .{},
-    outstanding: usize = 0,
+    need_mode: types.Mode,
+    need_join: types.Join,
+    need_sequence: usize,
+    effects: []types.Effect,
+
+    ref_count: std.atomic.Value(usize),
+    mutex: runtime_io.Mutex = .{},
+    cond: runtime_io.Condition = .{},
+    caller_done: bool = false,
+    results: std.AutoHashMap(u32, Completion),
+    outstanding: usize,
     completed: usize = 0,
     failure_error: ?types.Error = null,
     last_failure_error: ?types.Error = null,
     insert_error: ?error{OutOfMemory} = null,
     join_state: ?reactor_join.JoinState = null,
     join_status: ?reactor_join.Status = null,
-    step_decision: ?types.Decision = null,
-    completed_step_ctx: ?*StepJobContext = null,
 
-    fn run(self: *ReactorNeedRunner) !types.Decision {
-        self.results = std.AutoHashMap(u32, Completion).init(self.allocator);
-        defer self.results.deinit();
+    fn create(
+        allocator: std.mem.Allocator,
+        exec: *Executor,
+        need: types.Need,
+        need_sequence: usize,
+        dispatcher: *effectors.EffectDispatcher,
+        effect_context: effectors.Context,
+        effector_jobs: *reactor_jobs.JobSystem,
+        task_system: ?*reactor_task_system.TaskSystem,
+    ) !*ReactorNeedRunner {
+        const self = try allocator.create(ReactorNeedRunner);
+        errdefer allocator.destroy(self);
 
-        self.outstanding = self.need.effects.len;
-        self.completed = 0;
-        self.failure_error = null;
-        self.last_failure_error = null;
-        self.insert_error = null;
-        self.join_status = null;
-        self.step_decision = null;
-        self.completed_step_ctx = null;
-        self.join_state = if (self.outstanding > 0)
-            reactor_join.JoinState.init(.{
-                .mode = self.need.mode,
-                .join = self.need.join,
-            }, self.outstanding, countRequiredEffects(self.need.effects))
-        else
-            null;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
 
-        slog.debug("reactor_need_start", &.{
-            slog.Attr.uint("need_seq", @as(u64, @intCast(self.need_sequence))),
-            slog.Attr.uint("effects", @as(u64, @intCast(self.outstanding))),
-            slog.Attr.uint("required", @as(u64, @intCast(countRequiredEffects(self.need.effects)))),
-            slog.Attr.string("mode", @tagName(self.need.mode)),
-            slog.Attr.string("join", @tagName(self.need.join)),
-        });
-
-        if (self.outstanding == 0) {
-            if (self.need.continuation) |continuation| {
-                if (self.telemetry_ctx) |t| {
-                    t.stepResume(self.need_sequence, @intFromPtr(continuation), self.need.mode, self.need.join);
-                }
-                slog.debug("reactor_need_immediate_resume", &.{
-                    slog.Attr.uint("need_seq", @as(u64, @intCast(self.need_sequence))),
-                });
-                return self.executor.executeStepInternal(self.ctx_base, continuation, self.depth + 1);
-            } else {
-                // No continuation - proceed to next step in pipeline
-                return .Continue;
-            }
+        const total = need.effects.len;
+        const owned_effects = try arena.allocator().alloc(types.Effect, total);
+        for (need.effects, 0..) |eff, idx| {
+            owned_effects[idx] = try cloneEffect(arena.allocator(), eff);
         }
 
-        var index: usize = 0;
-        while (index < self.need.effects.len) : (index += 1) {
-            try self.scheduleEffect(&self.need.effects[index]);
+        self.* = .{
+            .allocator = allocator,
+            .arena = arena,
+            .effect_handler = exec.effect_handler,
+            .circuit_breakers = exec.circuit_breakers,
+            .dispatcher = dispatcher,
+            .effect_context = effect_context,
+            .effector_jobs = effector_jobs,
+            .task_system = task_system,
+            .telemetry_ctx = exec.telemetry_ctx,
+            .need_mode = need.mode,
+            .need_join = need.join,
+            .need_sequence = need_sequence,
+            .effects = owned_effects,
+            .ref_count = std.atomic.Value(usize).init(1), // 1 ref for caller
+            .results = std.AutoHashMap(u32, Completion).init(allocator),
+            .outstanding = total,
+            .join_state = if (total > 0)
+                reactor_join.JoinState.init(.{
+                    .mode = need.mode,
+                    .join = need.join,
+                }, total, countRequiredEffects(owned_effects))
+            else
+                null,
+        };
+        return self;
+    }
+
+    fn retain(self: *ReactorNeedRunner) void {
+        _ = self.ref_count.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *ReactorNeedRunner) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            self.releaseResultsLocked();
+            self.results.deinit();
+            self.arena.deinit();
+            self.allocator.destroy(self);
         }
+    }
 
-        self.awaitCompletion();
-
-        slog.debug("reactor_need_completed", &.{
-            slog.Attr.uint("need_seq", @as(u64, @intCast(self.need_sequence))),
-            slog.Attr.uint("completed", @as(u64, @intCast(self.completed))),
-        });
-
-        if (self.insert_error) |err| return err;
-        const final_status = if (self.join_state != null)
-            self.join_status orelse reactor_join.Status.success
-        else
-            reactor_join.Status.success;
-
-        if (final_status == .failure) {
-            slog.err("reactor_need_failure", &.{
-                slog.Attr.uint("need_seq", @as(u64, @intCast(self.need_sequence))),
-            });
-            self.releaseResults();
-            const failure = self.failure_error orelse self.last_failure_error orelse defaultJoinFailureError();
-            return .{ .Fail = failure };
-        }
-
+    fn releaseResultsLocked(self: *ReactorNeedRunner) void {
         var iter = self.results.iterator();
         while (iter.next()) |entry| {
-            const token = entry.key_ptr.*;
-            const completion = entry.value_ptr.*;
-
-            switch (completion.result) {
-                .success => |payload| {
-                    const data = payload.bytes;
-                    if (payload.allocator) |alloc| {
-                        errdefer alloc.free(data);
-                    }
-                    try self.ctx_base.slotPutString(token, data);
-                    if (payload.allocator) |alloc| {
-                        alloc.free(data);
-                    }
-                },
-                .failure => |err| {
-                    self.ctx_base.last_error = err;
-                },
-            }
+            var res = entry.value_ptr.result;
+            res.deinit();
         }
-
-        if (self.telemetry_ctx) |t| {
-            t.stepResume(self.need_sequence, @intFromPtr(self.need.continuation), self.need.mode, self.need.join);
-        }
-
-        slog.debug("reactor_need_resume_ready", &.{
-            slog.Attr.uint("need_seq", @as(u64, @intCast(self.need_sequence))),
-            slog.Attr.uint("step_ptr", if (self.need.continuation) |c| @intFromPtr(c) else 0),
-        });
-
-        if (self.task_system) |ts| {
-            return try self.resumeStepViaTaskSystem(ts);
-        }
-
-        if (self.need.continuation) |continuation| {
-            return self.executor.executeStepInternal(self.ctx_base, continuation, self.depth + 1);
-        } else {
-            // No continuation - proceed to next step in pipeline
-            return .Continue;
-        }
+        self.results.clearRetainingCapacity();
     }
 
     fn scheduleEffect(self: *ReactorNeedRunner, effect_ptr: *const types.Effect) !void {
@@ -192,22 +272,14 @@ const ReactorNeedRunner = struct {
                 .kind = @tagName(effect_ptr.*),
                 .token = token,
                 .required = required,
-                .mode = self.need.mode,
-                .join = self.need.join,
+                .mode = self.need_mode,
+                .join = self.need_join,
                 .timeout_ms = timeout_ms,
                 .target = target,
                 .need_sequence = self.need_sequence,
             })
         else
             0;
-
-        slog.debug("reactor_effect_schedule", &.{
-            slog.Attr.uint("need_seq", @as(u64, @intCast(self.need_sequence))),
-            slog.Attr.string("effect", @tagName(effect_ptr.*)),
-            slog.Attr.uint("token", @as(u64, @intCast(token))),
-            slog.Attr.bool("required", required),
-            slog.Attr.uint("timeout_ms", @as(u64, timeout_ms)),
-        });
 
         const job_ctx = try self.allocator.create(JobContext);
         job_ctx.* = .{
@@ -220,17 +292,17 @@ const ReactorNeedRunner = struct {
             .queue_label = self.effector_jobs.label(),
         };
 
+        // Hold a runner ref for the lifetime of the background job.
+        self.retain();
+
         const job = reactor_jobs.Job{
             .callback = reactorNeedJobCallback,
             .ctx = @ptrCast(@alignCast(job_ctx)),
         };
 
         const submit_attempt = self.trySubmitCompute(effect_ptr.*, job) catch |submit_err| {
-            slog.err("reactor_effect_compute_submit_failed", &.{
-                slog.Attr.string("effect", @tagName(effect_ptr.*)),
-                slog.Attr.string("error", @errorName(submit_err)),
-            });
             self.allocator.destroy(job_ctx);
+            self.release();
             return submit_err;
         };
 
@@ -245,40 +317,21 @@ const ReactorNeedRunner = struct {
                             .queue = job_ctx.queue_label,
                         });
                     }
-                    slog.debug("reactor_effect_compute_enqueued", &.{
-                        slog.Attr.string("effect", @tagName(effect_ptr.*)),
-                        slog.Attr.uint("token", @as(u64, @intCast(token))),
-                    });
                     return;
                 },
                 .fallback => {
                     job_ctx.queue_label = self.effector_jobs.label();
-                    slog.debug("reactor_effect_compute_fallback", &.{
-                        slog.Attr.string("effect", @tagName(effect_ptr.*)),
-                        slog.Attr.uint("token", @as(u64, @intCast(token))),
-                    });
                 },
             }
         }
 
         self.effector_jobs.submit(job) catch |err| {
             const failure = effectQueueFailure(effect_ptr.*, err);
-            slog.err("reactor_effect_enqueue_failed", &.{
-                slog.Attr.string("effect", @tagName(effect_ptr.*)),
-                slog.Attr.uint("token", @as(u64, @intCast(token))),
-                slog.Attr.string("error", @errorName(err)),
-                slog.Attr.string("queue", self.effector_jobs.label()),
-            });
             self.recordCompletion(job_ctx, .{ .failure = failure });
             self.allocator.destroy(job_ctx);
+            self.release();
             return;
         };
-
-        slog.debug("reactor_effect_enqueued", &.{
-            slog.Attr.string("effect", @tagName(effect_ptr.*)),
-            slog.Attr.uint("token", @as(u64, @intCast(token))),
-            slog.Attr.string("queue", self.effector_jobs.label()),
-        });
 
         if (self.telemetry_ctx) |t| {
             t.effectJobEnqueued(.{
@@ -289,39 +342,56 @@ const ReactorNeedRunner = struct {
         }
     }
 
-    fn executeEffect(self: *ReactorNeedRunner, effect_ptr: *const types.Effect, timeout_ms: u32) types.EffectResult {
-        slog.debug("reactor_effect_execute", &.{
-            slog.Attr.string("effect", @tagName(effect_ptr.*)),
-            slog.Attr.uint("token", @as(u64, @intCast(effectToken(effect_ptr.*)))),
-            slog.Attr.uint("timeout_ms", @as(u64, timeout_ms)),
-        });
+    fn executeEffectOnce(self: *ReactorNeedRunner, effect_ptr: *const types.Effect, timeout_ms: u32) types.EffectResult {
+        const target = effectTarget(effect_ptr.*);
+        const breaker = checkCircuitBreaker(self.circuit_breakers, target);
+        if (breaker) |cb| {
+            if (!cb.canExecute()) {
+                return circuitBreakerOpenResult(target);
+            }
+        }
 
-        const dispatch_result = blk: {
-            const res = self.dispatcher.dispatch(&self.effect_context, effect_ptr.*) catch |err| switch (err) {
-                error.UnsupportedEffect => {
-                    slog.debug("reactor_effect_dispatch_unsupported", &.{
-                        slog.Attr.string("effect", @tagName(effect_ptr.*)),
-                    });
-                    break :blk null;
-                },
+        // Note: parallel detached jobs must not retain caller `user_context`.
+        var ec = self.effect_context;
+        ec.user_context = null;
+        ec.slot_lookup = null;
+
+        const result: types.EffectResult = blk: {
+            const dispatch_res = self.dispatcher.dispatch(&ec, effect_ptr.*) catch |err| switch (err) {
+                error.UnsupportedEffect => break :blk null,
             };
-            break :blk res;
-        };
-        if (dispatch_result) |result| return result;
-
-        return self.executor.effect_handler(effect_ptr, timeout_ms) catch {
-            const error_result: types.Error = .{
+            break :blk dispatch_res;
+        } orelse self.effect_handler(effect_ptr, .{ .timeout_ms = timeout_ms }) catch types.EffectResult{
+            .failure = .{
                 .kind = types.ErrorCode.UpstreamUnavailable,
                 .ctx = .{ .what = "effect", .key = @tagName(effect_ptr.*) },
-            };
-            slog.err("reactor_effect_execute_failed", &.{
-                slog.Attr.string("effect", @tagName(effect_ptr.*)),
-            });
-            return .{ .failure = error_result };
+            },
         };
+
+        if (breaker) |cb| {
+            if (result == .success) cb.recordSuccess() else cb.recordFailure();
+        }
+
+        return result;
+    }
+
+    fn executeEffect(self: *ReactorNeedRunner, effect_ptr: *const types.Effect, timeout_ms: u32) types.EffectResult {
+        const retry = effectRetry(effect_ptr.*);
+        var attempt: u8 = 0;
+        while (true) {
+            var result = self.executeEffectOnce(effect_ptr, timeout_ms);
+            if (result == .success) return result;
+            if (attempt >= retry.max) return result;
+
+            result.deinit();
+            const backoff_ms = computeRetryBackoffMs(retry, attempt);
+            if (backoff_ms > 0) runtime_io.sleepMs(backoff_ms);
+            attempt += 1;
+        }
     }
 
     fn recordCompletion(self: *ReactorNeedRunner, job_ctx: *const JobContext, result: types.EffectResult) void {
+        var owned_result = result;
         var bytes_len: ?usize = null;
         var error_ctx: ?types.ErrorCtx = null;
         var failure_details: ?types.Error = null;
@@ -329,7 +399,7 @@ const ReactorNeedRunner = struct {
 
         const worker_info = reactor_jobs.currentWorkerInfo();
 
-        switch (result) {
+        switch (owned_result) {
             .success => |payload| {
                 is_success = true;
                 bytes_len = payload.bytes.len;
@@ -340,17 +410,14 @@ const ReactorNeedRunner = struct {
             },
         }
 
-        const completed_bytes: u64 = if (bytes_len) |len| @intCast(len) else 0;
-        const error_key = if (error_ctx) |ctx| ctx.key else "unknown";
-        slog.debug("reactor_effect_complete", &.{
-            slog.Attr.string("effect", @tagName(job_ctx.effect.*)),
-            slog.Attr.uint("token", @as(u64, @intCast(job_ctx.token))),
-            slog.Attr.bool("success", is_success),
-            slog.Attr.uint("sequence", @as(u64, @intCast(job_ctx.telemetry_sequence))),
-            slog.Attr.bool("required", job_ctx.required),
-            slog.Attr.uint("bytes", completed_bytes),
-            slog.Attr.string("error", if (is_success) "" else error_key),
-        });
+        self.mutex.lock();
+        if (self.caller_done) {
+            // Caller already woke early via join strategy and returned; safely discard straggler result.
+            self.completed += 1;
+            self.mutex.unlock();
+            owned_result.deinit();
+            return;
+        }
 
         if (self.telemetry_ctx) |t| {
             t.effectJobCompleted(.{
@@ -363,18 +430,18 @@ const ReactorNeedRunner = struct {
             });
         }
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
         if (self.insert_error == null) {
             self.results.put(job_ctx.token, .{
-                .result = result,
+                .result = owned_result,
                 .required = job_ctx.required,
                 .effect = job_ctx.effect,
                 .sequence = job_ctx.telemetry_sequence,
             }) catch |err| {
                 self.insert_error = err;
+                owned_result.deinit();
             };
+        } else {
+            owned_result.deinit();
         }
 
         if (!is_success and failure_details != null) {
@@ -412,38 +479,18 @@ const ReactorNeedRunner = struct {
 
         self.completed += 1;
         self.cond.signal();
+        self.mutex.unlock();
     }
 
     fn awaitCompletion(self: *ReactorNeedRunner) void {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        while (self.completed < self.outstanding) {
-            slog.debug("reactor_need_wait", &.{
-                slog.Attr.uint("need_seq", @as(u64, @intCast(self.need_sequence))),
-                slog.Attr.uint("completed", @as(u64, @intCast(self.completed))),
-                slog.Attr.uint("outstanding", @as(u64, @intCast(self.outstanding))),
-            });
+        // Wake immediately once join_state hits a terminal status OR all effects complete.
+        while (self.join_status == null and self.completed < self.outstanding) {
             self.cond.wait(&self.mutex);
         }
-        slog.debug("reactor_need_wake", &.{
-            slog.Attr.uint("need_seq", @as(u64, @intCast(self.need_sequence))),
-            slog.Attr.uint("completed", @as(u64, @intCast(self.completed))),
-        });
-    }
-
-    fn releaseResults(self: *ReactorNeedRunner) void {
-        var iter = self.results.iterator();
-        while (iter.next()) |entry| {
-            switch (entry.value_ptr.result) {
-                .success => |payload| {
-                    if (payload.allocator) |alloc| {
-                        alloc.free(payload.bytes);
-                    }
-                },
-                .failure => {},
-            }
-        }
+        self.caller_done = true;
     }
 
     const SubmitComputeResult = enum { done, fallback };
@@ -460,222 +507,229 @@ const ReactorNeedRunner = struct {
 
         return SubmitComputeResult.done;
     }
-
-    const StepJobContext = struct {
-        runner: *ReactorNeedRunner,
-        queue_label: []const u8,
-    };
-
-    fn resumeStepViaTaskSystem(self: *ReactorNeedRunner, ts: *reactor_task_system.TaskSystem) !types.Decision {
-        const step_jobs = ts.stepJobs();
-        const queue_label = step_jobs.label();
-
-        const job_ctx = try self.allocator.create(StepJobContext);
-        job_ctx.* = .{ .runner = self, .queue_label = queue_label };
-
-        self.mutex.lock();
-        self.step_decision = null;
-        self.mutex.unlock();
-
-        slog.debug("reactor_step_context_allocated", &.{
-            slog.Attr.uint("need_seq", @as(u64, @intCast(self.need_sequence))),
-            slog.Attr.uint("job_ctx", @as(u64, @intCast(@intFromPtr(job_ctx)))),
-        });
-
-        const job = reactor_jobs.Job{
-            .callback = stepJobCallback,
-            .ctx = @ptrCast(@alignCast(job_ctx)),
-        };
-
-        slog.debug("reactor_step_schedule", &.{
-            slog.Attr.uint("need_seq", @as(u64, @intCast(self.need_sequence))),
-            slog.Attr.uint("job_ctx", @as(u64, @intCast(@intFromPtr(job_ctx)))),
-        });
-
-        ts.submitStep(job) catch |err| {
-            self.allocator.destroy(job_ctx);
-            const failure = stepQueueFailure(err);
-            slog.err("reactor_step_enqueue_failed", &.{
-                slog.Attr.uint("need_seq", @as(u64, @intCast(self.need_sequence))),
-                slog.Attr.string("error", @errorName(err)),
-            });
-            return .{ .Fail = failure };
-        };
-
-        slog.debug("reactor_step_enqueued", &.{
-            slog.Attr.uint("need_seq", @as(u64, @intCast(self.need_sequence))),
-            slog.Attr.uint("job_ctx", @as(u64, @intCast(@intFromPtr(job_ctx)))),
-        });
-
-        if (self.telemetry_ctx) |t| {
-            t.stepJobEnqueued(.{
-                .need_sequence = self.need_sequence,
-                .job_ctx = @intFromPtr(job_ctx),
-                .queue = queue_label,
-            });
-        }
-
-        return self.waitForStepDecision();
-    }
-
-    fn waitForStepDecision(self: *ReactorNeedRunner) types.Decision {
-        self.mutex.lock();
-        while (self.step_decision == null) {
-            slog.debug("reactor_step_wait", &.{
-                slog.Attr.uint("need_seq", @as(u64, @intCast(self.need_sequence))),
-            });
-            if (self.telemetry_ctx) |t| {
-                t.stepWait(self.need_sequence);
-            }
-            self.cond.wait(&self.mutex);
-        }
-
-        const decision = self.step_decision.?;
-        const job_ctx = self.completed_step_ctx;
-        self.step_decision = null;
-        self.completed_step_ctx = null;
-        self.mutex.unlock();
-
-        if (job_ctx) |ctx| {
-            slog.debug("reactor_step_context_free", &.{
-                slog.Attr.uint("need_seq", @as(u64, @intCast(self.need_sequence))),
-                slog.Attr.uint("job_ctx", @as(u64, @intCast(@intFromPtr(ctx)))),
-            });
-            self.allocator.destroy(ctx);
-        }
-
-        slog.debug("reactor_step_decision", &.{
-            slog.Attr.uint("need_seq", @as(u64, @intCast(self.need_sequence))),
-            slog.Attr.string("decision", @tagName(decision)),
-        });
-        return decision;
-    }
-
-    fn finishStep(self: *ReactorNeedRunner, decision: types.Decision) void {
-        self.mutex.lock();
-        self.step_decision = decision;
-        self.mutex.unlock();
-        self.cond.signal();
-        slog.debug("reactor_step_publish", &.{
-            slog.Attr.uint("need_seq", @as(u64, @intCast(self.need_sequence))),
-            slog.Attr.string("decision", @tagName(decision)),
-        });
-    }
-
-    fn markStepJobComplete(self: *ReactorNeedRunner, job_ctx: *StepJobContext) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        slog.debug("reactor_step_context_complete", &.{
-            slog.Attr.uint("need_seq", @as(u64, @intCast(self.need_sequence))),
-            slog.Attr.uint("job_ctx", @as(u64, @intCast(@intFromPtr(job_ctx)))),
-        });
-        self.completed_step_ctx = job_ctx;
-    }
 };
 
 fn reactorNeedJobCallback(ctx_ptr: *anyopaque) void {
     const job_ctx: *ReactorNeedRunner.JobContext = @ptrCast(@alignCast(ctx_ptr));
     const runner = job_ctx.runner;
-    slog.debug("reactor_effect_job_start", &.{
-        slog.Attr.string("effect", @tagName(job_ctx.effect.*)),
-        slog.Attr.uint("token", @as(u64, @intCast(job_ctx.token))),
-    });
-    if (runner.telemetry_ctx) |t| {
-        const worker_info = reactor_jobs.currentWorkerInfo();
-        t.effectJobStarted(.{
-            .need_sequence = runner.need_sequence,
-            .effect_sequence = job_ctx.telemetry_sequence,
-            .queue = job_ctx.queue_label,
-            .job_ctx = @intFromPtr(job_ctx),
-            .worker_index = if (worker_info) |info| info.worker_index else null,
-        });
+    defer {
+        runner.allocator.destroy(job_ctx);
+        runner.release();
     }
-    const result = runner.executeEffect(job_ctx.effect, job_ctx.timeout_ms);
-    runner.recordCompletion(job_ctx, result);
-    slog.debug("reactor_effect_job_finish", &.{
-        slog.Attr.string("effect", @tagName(job_ctx.effect.*)),
-        slog.Attr.uint("token", @as(u64, @intCast(job_ctx.token))),
-    });
-    runner.allocator.destroy(job_ctx);
-}
-
-fn stepJobCallback(ctx_ptr: *anyopaque) void {
-    const job_ctx: *ReactorNeedRunner.StepJobContext = @ptrCast(@alignCast(ctx_ptr));
-    const runner = job_ctx.runner;
-
-    slog.debug("reactor_step_job_start", &.{
-        slog.Attr.uint("need_seq", @as(u64, @intCast(runner.need_sequence))),
-        slog.Attr.uint("job_ctx", @as(u64, @intCast(@intFromPtr(job_ctx)))),
-    });
 
     const worker_info = reactor_jobs.currentWorkerInfo();
-    const worker_index_value: ?usize = if (worker_info) |info| info.worker_index else null;
-    const queue_label = if (worker_info) |info| info.queue else job_ctx.queue_label;
-
-    if (runner.telemetry_ctx) |t| {
-        t.stepJobStarted(.{
-            .need_sequence = runner.need_sequence,
-            .job_ctx = @intFromPtr(job_ctx),
-            .queue = queue_label,
-            .worker_index = worker_index_value,
-        });
-    }
-
-    const decision = if (runner.need.continuation) |continuation|
-        runner.executor.executeStepInternal(runner.ctx_base, continuation, runner.depth + 1) catch |err| {
-            const failure = failFromCrash(runner.executor, runner.ctx_base, "step", err, runner.depth + 1);
-            slog.err("reactor_step_job_crash", &.{
-                slog.Attr.uint("need_seq", @as(u64, @intCast(runner.need_sequence))),
-                slog.Attr.string("error", @errorName(err)),
+    runner.mutex.lock();
+    if (!runner.caller_done) {
+        if (runner.telemetry_ctx) |t| {
+            t.effectJobStarted(.{
+                .need_sequence = runner.need_sequence,
+                .effect_sequence = job_ctx.telemetry_sequence,
+                .queue = job_ctx.queue_label,
+                .job_ctx = @intFromPtr(job_ctx),
+                .worker_index = if (worker_info) |info| info.worker_index else null,
             });
-            runner.markStepJobComplete(job_ctx);
-            if (runner.telemetry_ctx) |t| {
-                t.stepJobCompleted(.{
-                    .need_sequence = runner.need_sequence,
-                    .job_ctx = @intFromPtr(job_ctx),
-                    .queue = queue_label,
-                    .worker_index = worker_index_value,
-                    .decision = @tagName(failure),
-                });
-            }
-            runner.finishStep(failure);
-            return;
         }
-    else
-        types.Decision.Continue;
-
-    runner.markStepJobComplete(job_ctx);
-    if (runner.telemetry_ctx) |t| {
-        t.stepJobCompleted(.{
-            .need_sequence = runner.need_sequence,
-            .job_ctx = @intFromPtr(job_ctx),
-            .queue = queue_label,
-            .worker_index = worker_index_value,
-            .decision = @tagName(decision),
-        });
     }
-    runner.finishStep(decision);
-    slog.debug("reactor_step_job_finish", &.{
-        slog.Attr.uint("need_seq", @as(u64, @intCast(runner.need_sequence))),
-        slog.Attr.string("decision", @tagName(decision)),
-    });
+    runner.mutex.unlock();
+
+    const result = runner.executeEffect(job_ctx.effect, job_ctx.timeout_ms);
+    runner.recordCompletion(job_ctx, result);
+}
+
+fn cloneHeaders(arena: std.mem.Allocator, headers: []const types.Header) ![]const types.Header {
+    if (headers.len == 0) return &.{};
+    const out = try arena.alloc(types.Header, headers.len);
+    for (headers, 0..) |h, i| {
+        out[i] = .{
+            .name = try arena.dupe(u8, h.name),
+            .value = try arena.dupe(u8, h.value),
+        };
+    }
+    return out;
+}
+
+fn cloneDbParams(arena: std.mem.Allocator, params: []const types.DbParam) ![]const types.DbParam {
+    if (params.len == 0) return &.{};
+    const out = try arena.alloc(types.DbParam, params.len);
+    for (params, 0..) |p, i| {
+        out[i] = switch (p) {
+            .null => .null,
+            .int => |v| .{ .int = v },
+            .float => |v| .{ .float = v },
+            .slot => |s| .{ .slot = s },
+            .text => |t| .{ .text = try arena.dupe(u8, t) },
+            .blob => |b| .{ .blob = try arena.dupe(u8, b) },
+        };
+    }
+    return out;
+}
+
+/// Deep-copy an `Effect` and all of its slice payloads into `arena` so detached
+/// background reactor jobs never reference request-arena memory after early wake.
+fn cloneEffect(arena: std.mem.Allocator, effect: types.Effect) !types.Effect {
+    return switch (effect) {
+        .http_get => |e| .{ .http_get = .{
+            .url = try arena.dupe(u8, e.url),
+            .token = e.token,
+            .timeout_ms = e.timeout_ms,
+            .retry = e.retry,
+            .required = e.required,
+        } },
+        .http_head => |e| .{ .http_head = .{
+            .url = try arena.dupe(u8, e.url),
+            .headers = try cloneHeaders(arena, e.headers),
+            .token = e.token,
+            .timeout_ms = e.timeout_ms,
+            .retry = e.retry,
+            .required = e.required,
+        } },
+        .http_post => |e| .{ .http_post = .{
+            .url = try arena.dupe(u8, e.url),
+            .body = try arena.dupe(u8, e.body),
+            .headers = try cloneHeaders(arena, e.headers),
+            .token = e.token,
+            .timeout_ms = e.timeout_ms,
+            .retry = e.retry,
+            .required = e.required,
+        } },
+        .http_put => |e| .{ .http_put = .{
+            .url = try arena.dupe(u8, e.url),
+            .body = try arena.dupe(u8, e.body),
+            .headers = try cloneHeaders(arena, e.headers),
+            .token = e.token,
+            .timeout_ms = e.timeout_ms,
+            .retry = e.retry,
+            .required = e.required,
+        } },
+        .http_delete => |e| .{ .http_delete = .{
+            .url = try arena.dupe(u8, e.url),
+            .body = try arena.dupe(u8, e.body),
+            .headers = try cloneHeaders(arena, e.headers),
+            .token = e.token,
+            .timeout_ms = e.timeout_ms,
+            .retry = e.retry,
+            .required = e.required,
+        } },
+        .http_options => |e| .{ .http_options = .{
+            .url = try arena.dupe(u8, e.url),
+            .headers = try cloneHeaders(arena, e.headers),
+            .token = e.token,
+            .timeout_ms = e.timeout_ms,
+            .retry = e.retry,
+            .required = e.required,
+        } },
+        .http_trace => |e| .{ .http_trace = .{
+            .url = try arena.dupe(u8, e.url),
+            .headers = try cloneHeaders(arena, e.headers),
+            .token = e.token,
+            .timeout_ms = e.timeout_ms,
+            .retry = e.retry,
+            .required = e.required,
+        } },
+        .http_patch => |e| .{ .http_patch = .{
+            .url = try arena.dupe(u8, e.url),
+            .body = try arena.dupe(u8, e.body),
+            .headers = try cloneHeaders(arena, e.headers),
+            .token = e.token,
+            .timeout_ms = e.timeout_ms,
+            .retry = e.retry,
+            .required = e.required,
+        } },
+        .db_get => |e| .{ .db_get = .{
+            .key = try arena.dupe(u8, e.key),
+            .token = e.token,
+            .timeout_ms = e.timeout_ms,
+            .retry = e.retry,
+            .required = e.required,
+        } },
+        .db_put => |e| .{ .db_put = .{
+            .key = try arena.dupe(u8, e.key),
+            .value = try arena.dupe(u8, e.value),
+            .token = e.token,
+            .timeout_ms = e.timeout_ms,
+            .retry = e.retry,
+            .required = e.required,
+            .idem = try arena.dupe(u8, e.idem),
+        } },
+        .db_del => |e| .{ .db_del = .{
+            .key = try arena.dupe(u8, e.key),
+            .token = e.token,
+            .timeout_ms = e.timeout_ms,
+            .retry = e.retry,
+            .required = e.required,
+            .idem = try arena.dupe(u8, e.idem),
+        } },
+        .db_query => |e| .{ .db_query = .{
+            .sql = try arena.dupe(u8, e.sql),
+            .params = try cloneDbParams(arena, e.params),
+            .token = e.token,
+            .timeout_ms = e.timeout_ms,
+            .retry = e.retry,
+            .required = e.required,
+        } },
+        .db_scan => |e| .{ .db_scan = .{
+            .prefix = try arena.dupe(u8, e.prefix),
+            .token = e.token,
+            .timeout_ms = e.timeout_ms,
+            .retry = e.retry,
+            .required = e.required,
+        } },
+        .file_json_read => |e| .{ .file_json_read = .{
+            .path = try arena.dupe(u8, e.path),
+            .token = e.token,
+            .required = e.required,
+        } },
+        .file_json_write => |e| .{ .file_json_write = .{
+            .path = try arena.dupe(u8, e.path),
+            .data = try arena.dupe(u8, e.data),
+            .token = e.token,
+            .required = e.required,
+        } },
+        .compute_task => |e| .{ .compute_task = .{
+            .operation = try arena.dupe(u8, e.operation),
+            .token = e.token,
+            .timeout_ms = e.timeout_ms,
+            .required = e.required,
+            .metadata = e.metadata,
+            .cpu_budget_ms = e.cpu_budget_ms,
+            .priority = e.priority,
+            .park_on_budget_exceeded = e.park_on_budget_exceeded,
+            .cooperative_yield_interval_ms = e.cooperative_yield_interval_ms,
+        } },
+        .kv_cache_get => |e| .{ .kv_cache_get = .{
+            .key = try arena.dupe(u8, e.key),
+            .token = e.token,
+            .timeout_ms = e.timeout_ms,
+            .required = e.required,
+        } },
+        .kv_cache_set => |e| .{ .kv_cache_set = .{
+            .key = try arena.dupe(u8, e.key),
+            .value = try arena.dupe(u8, e.value),
+            .token = e.token,
+            .timeout_ms = e.timeout_ms,
+            .required = e.required,
+            .ttl_ms = e.ttl_ms,
+        } },
+        .kv_cache_delete => |e| .{ .kv_cache_delete = .{
+            .key = try arena.dupe(u8, e.key),
+            .token = e.token,
+            .timeout_ms = e.timeout_ms,
+            .required = e.required,
+        } },
+    };
 }
 
 /// Executor manages step execution and effect handling.
 pub const Executor = struct {
     allocator: std.mem.Allocator,
     mode: ExecutionMode = .Synchronous,
-
-    /// Effect handler: called to perform an effect and return result.
-    /// Signature: fn (*const Effect, timeout_ms: u32) anyerror!types.EffectResult
-    effect_handler: *const fn (*const types.Effect, u32) anyerror!types.EffectResult,
-
-    /// Optional telemetry sink for tracing spans/events
+    effect_handler: types.EffectHandlerFn,
+    circuit_breakers: ?*circuit_breaker.CircuitBreakerPool = null,
     telemetry_ctx: ?*telemetry.Telemetry = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
-        effect_handler: *const fn (*const types.Effect, u32) anyerror!types.EffectResult,
+        effect_handler: types.EffectHandlerFn,
     ) Executor {
         return .{
             .allocator = allocator,
@@ -683,10 +737,23 @@ pub const Executor = struct {
         };
     }
 
+    pub fn initWithCircuitBreakers(
+        allocator: std.mem.Allocator,
+        effect_handler: types.EffectHandlerFn,
+        cb_pool: ?*circuit_breaker.CircuitBreakerPool,
+    ) Executor {
+        return .{
+            .allocator = allocator,
+            .effect_handler = effect_handler,
+            .circuit_breakers = cb_pool,
+        };
+    }
+
+    pub fn setCircuitBreakers(self: *Executor, pool: ?*circuit_breaker.CircuitBreakerPool) void {
+        self.circuit_breakers = pool;
+    }
+
     /// Execute a single step that may require effects.
-    /// Returns:
-    /// - .Continue / .Done / .Fail: final decision
-    /// - .need: effects not yet executed (only if executor is in Async mode)
     pub fn executeStep(
         self: *Executor,
         ctx_base: *ctx_module.CtxBase,
@@ -707,14 +774,12 @@ pub const Executor = struct {
         return self.executeStepInternal(ctx_base, step_fn, 0);
     }
 
-    /// Internal: execute step and handle any Need decisions recursively.
     fn executeStepInternal(
         self: *Executor,
         ctx_base: *ctx_module.CtxBase,
         step_fn: *const fn (*ctx_module.CtxBase) anyerror!types.Decision,
         depth: usize,
     ) !types.Decision {
-        // Safety: prevent infinite recursion
         if (depth > 1000) {
             return .{ .Fail = .{
                 .kind = types.ErrorCode.InternalError,
@@ -722,17 +787,10 @@ pub const Executor = struct {
             } };
         }
 
-        // Call the step function (it will receive *CtxBase directly)
-        const ptr = @intFromPtr(step_fn);
-        slog.debug("Executing step function", &.{
-            slog.Attr.uint("fn_ptr", @as(u64, @intCast(ptr))),
-            slog.Attr.uint("depth", @as(u64, @intCast(depth))),
-        });
         var decision = step_fn(ctx_base) catch |err| {
             return failFromCrash(self, ctx_base, "step", err, depth);
         };
 
-        // Handle any Need decisions by executing effects
         while (decision == .need) {
             const need = decision.need;
             const need_sequence = if (self.telemetry_ctx) |t|
@@ -752,7 +810,66 @@ pub const Executor = struct {
         return decision;
     }
 
-    /// Execute all effects in a Need and call the continuation.
+    fn executeEffectWithPolicies(
+        self: *Executor,
+        ctx_base: *ctx_module.CtxBase,
+        effect: *const types.Effect,
+        timeout_ms: u32,
+        dispatcher: ?*effectors.EffectDispatcher,
+        effect_context: ?effectors.Context,
+    ) types.EffectResult {
+        const target = effectTarget(effect.*);
+        const breaker = checkCircuitBreaker(self.circuit_breakers, target);
+        if (breaker) |cb| {
+            if (!cb.canExecute()) {
+                return circuitBreakerOpenResult(target);
+            }
+        }
+
+        const retry = effectRetry(effect.*);
+        var attempt: u8 = 0;
+        const result: types.EffectResult = retry_loop: while (true) {
+            var candidate: types.EffectResult = undefined;
+            var handled = false;
+
+            if (dispatcher) |d| {
+                if (effect_context) |base_ctx| {
+                    var ec = base_ctx;
+                    ec.slot_lookup = ctxSlotLookup;
+                    ec.user_context = ctx_base;
+                    if (d.dispatch(&ec, effect.*)) |res| {
+                        candidate = res;
+                        handled = true;
+                    } else |err| switch (err) {
+                        error.UnsupportedEffect => {},
+                    }
+                }
+            }
+
+            if (!handled) {
+                candidate = self.effect_handler(effect, .{ .timeout_ms = timeout_ms }) catch types.EffectResult{
+                    .failure = .{
+                        .kind = types.ErrorCode.UpstreamUnavailable,
+                        .ctx = .{ .what = "effect", .key = @tagName(effect.*) },
+                    },
+                };
+            }
+
+            if (candidate == .success) break :retry_loop candidate;
+            if (attempt >= retry.max) break :retry_loop candidate;
+
+            candidate.deinit();
+            const backoff_ms = computeRetryBackoffMs(retry, attempt);
+            if (backoff_ms > 0) runtime_io.sleepMs(backoff_ms);
+            attempt += 1;
+        };
+
+        if (breaker) |cb| {
+            if (result == .success) cb.recordSuccess() else cb.recordFailure();
+        }
+        return result;
+    }
+
     fn executeNeed(
         self: *Executor,
         ctx_base: *ctx_module.CtxBase,
@@ -760,24 +877,27 @@ pub const Executor = struct {
         depth: usize,
         need_sequence: usize,
     ) anyerror!types.Decision {
-        if (try self.maybeExecuteNeedViaReactor(ctx_base, need, depth, need_sequence)) |reactor_decision| {
-            return reactor_decision;
+        var saga_log = try recordSagaCompensations(ctx_base.allocator, need.compensations);
+        defer saga_log.deinit();
+
+        // Dispatch parallel multi-effect needs onto the reactor worker pool when enabled.
+        if (need.mode == .Parallel and need.effects.len > 1) {
+            if (try self.maybeExecuteNeedParallelViaReactor(ctx_base, need, depth, need_sequence, &saga_log)) |reactor_decision| {
+                return reactor_decision;
+            }
         }
 
-        // Saga Pattern Stub: Check for compensations and fail if present
-        // TODO: Implement saga compensation execution (see docs/wants.md line 73)
-        if (need.compensations.len > 0) {
-            slog.warn("Saga compensations requested but not yet implemented", &.{
-                slog.Attr.uint("compensation_count", @as(u64, @intCast(need.compensations.len))),
-                slog.Attr.uint("need_sequence", @as(u64, @intCast(need_sequence))),
-            });
-            return .{ .Fail = .{
-                .kind = types.ErrorCode.InternalError,
-                .ctx = .{ .what = "saga", .key = "compensation_unimplemented" },
-            } };
-        }
+        // Strict sequential execution (also fallback when reactor is disabled).
+        const resources = runtime_global.maybeGet();
+        const dispatcher: ?*effectors.EffectDispatcher = if (resources) |r|
+            if (r.reactorEnabled()) r.reactorEffectDispatcher() else null
+        else
+            null;
+        const effect_context: ?effectors.Context = if (resources) |r|
+            if (r.reactorEnabled()) r.reactorEffectContext() else null
+        else
+            null;
 
-        // Track effect results by token (slot identifier)
         var results = std.AutoHashMap(u32, types.EffectResult).init(ctx_base.allocator);
         defer results.deinit();
 
@@ -795,8 +915,6 @@ pub const Executor = struct {
         var required_failure: ?types.Error = null;
         var last_failure: ?types.Error = null;
 
-        // MVP: execute sequentially regardless of mode
-        // Phase-2 can parallelize this
         effect_loop: for (need.effects) |effect| {
             const effect_kind = @tagName(effect);
             const token = effectToken(effect);
@@ -818,52 +936,7 @@ pub const Executor = struct {
             else
                 0;
 
-            var should_break = false;
-
-            const result = self.effect_handler(&effect, timeout_ms) catch {
-                const error_result: types.Error = .{
-                    .kind = types.ErrorCode.UpstreamUnavailable,
-                    .ctx = .{ .what = "effect", .key = @tagName(effect) },
-                };
-                try results.put(token, .{ .failure = error_result });
-                if (self.telemetry_ctx) |t| {
-                    t.effectEnd(.{
-                        .sequence = effect_sequence,
-                        .need_sequence = need_sequence,
-                        .kind = effect_kind,
-                        .token = token,
-                        .required = required,
-                        .success = false,
-                        .bytes_len = null,
-                        .error_ctx = error_result.ctx,
-                    });
-                }
-
-                last_failure = error_result;
-                if (required) {
-                    required_failure = error_result;
-                }
-                ctx_base.last_error = error_result;
-
-                if (join_state) |*state| {
-                    const resolution = state.record(.{
-                        .required = required,
-                        .success = false,
-                    });
-                    switch (resolution) {
-                        .Pending => {},
-                        .Resume => |resume_info| {
-                            join_status = resume_info.status;
-                            if (state.isResumed()) {
-                                should_break = true;
-                            }
-                        },
-                    }
-                }
-                if (should_break) break :effect_loop;
-                continue;
-            };
-
+            const result = self.executeEffectWithPolicies(ctx_base, &effect, timeout_ms, dispatcher, effect_context);
             try results.put(token, result);
 
             var bytes_len: ?usize = null;
@@ -894,7 +967,6 @@ pub const Executor = struct {
                 });
             }
 
-            // If this is a required effect that failed, mark failure
             if (!is_success and failure_details != null) {
                 last_failure = failure_details;
                 if (required) {
@@ -913,73 +985,56 @@ pub const Executor = struct {
                     .Resume => |resume_info| {
                         join_status = resume_info.status;
                         if (state.isResumed()) {
-                            should_break = true;
+                            break :effect_loop;
                         }
                     },
                 }
             }
-
-            if (should_break) break :effect_loop;
         }
 
         if (total_effects > 0) {
             const final_status = join_status orelse reactor_join.Status.success;
             if (final_status == .failure) {
                 releaseEffectResults(&results);
+                if (saga_log.len() > 0) {
+                    runSagaRollbacks(self, &saga_log, ctx_base, dispatcher, effect_context, need_sequence);
+                }
                 const failure = required_failure orelse last_failure orelse defaultJoinFailureError();
                 return .{ .Fail = failure };
             }
         }
 
-        // Store effect results in slots so steps can access them
         var results_iter = results.iterator();
         while (results_iter.next()) |entry| {
             const token = entry.key_ptr.*;
-            const result = entry.value_ptr.*;
-
+            var result = entry.value_ptr.*;
             switch (result) {
                 .success => |payload| {
-                    slog.debug("Effect success", &.{
-                        slog.Attr.uint("token", @intCast(token)),
-                        slog.Attr.int("len", @intCast(payload.bytes.len)),
-                    });
-
-                    const data = payload.bytes;
-                    if (payload.allocator) |alloc| {
-                        errdefer alloc.free(data);
-                    }
-
-                    try ctx_base.slotPutString(token, data);
-
-                    if (payload.allocator) |alloc| {
-                        alloc.free(data);
-                    }
+                    defer result.deinit();
+                    try ctx_base.slotPutString(token, payload.bytes);
                 },
                 .failure => |err| {
-                    // Store error in last_error context
                     ctx_base.last_error = err;
                 },
             }
         }
 
-        // Call the continuation function if present
         if (need.continuation) |continuation| {
             if (self.telemetry_ctx) |t| {
                 t.stepResume(need_sequence, @intFromPtr(continuation), need.mode, need.join);
             }
             return self.executeStepInternal(ctx_base, continuation, depth + 1);
-        } else {
-            // No continuation - proceed to next step in pipeline
-            return .Continue;
         }
+        return .Continue;
     }
 
-    fn maybeExecuteNeedViaReactor(
+    fn maybeExecuteNeedParallelViaReactor(
         self: *Executor,
         ctx_base: *ctx_module.CtxBase,
         need: types.Need,
         depth: usize,
         need_sequence: usize,
+        saga_log: *reactor_saga.SagaLog,
     ) !?types.Decision {
         const resources = runtime_global.maybeGet() orelse return null;
         if (!resources.reactorEnabled()) return null;
@@ -988,130 +1043,111 @@ pub const Executor = struct {
         const effect_context = resources.reactorEffectContext() orelse return null;
         const effector_jobs = resources.reactorEffectorJobs() orelse return null;
 
-        var runner = ReactorNeedRunner{
-            .allocator = self.allocator,
-            .executor = self,
-            .ctx_base = ctx_base,
-            .need = need,
-            .depth = depth,
-            .need_sequence = need_sequence,
-            .dispatcher = dispatcher,
-            .effect_context = effect_context,
-            .effector_jobs = effector_jobs,
-            .task_system = resources.reactorTaskSystem(),
-            .telemetry_ctx = self.telemetry_ctx,
-        };
+        const runner = try ReactorNeedRunner.create(
+            self.allocator,
+            self,
+            need,
+            need_sequence,
+            dispatcher,
+            effect_context,
+            effector_jobs,
+            resources.reactorTaskSystem(),
+        );
+        defer runner.release();
 
-        const decision = try runner.run();
-        return decision;
+        for (runner.effects) |*eff_ptr| {
+            try runner.scheduleEffect(eff_ptr);
+        }
+
+        runner.awaitCompletion();
+
+        runner.mutex.lock();
+        if (runner.insert_error) |err| {
+            runner.mutex.unlock();
+            return err;
+        }
+        const final_status = runner.join_status orelse reactor_join.Status.success;
+        const failure_err = runner.failure_error orelse runner.last_failure_error orelse defaultJoinFailureError();
+
+        if (final_status == .failure) {
+            runner.releaseResultsLocked();
+            runner.mutex.unlock();
+            if (saga_log.len() > 0) {
+                runSagaRollbacks(self, saga_log, ctx_base, dispatcher, effect_context, need_sequence);
+            }
+            return .{ .Fail = failure_err };
+        }
+
+        var iter = runner.results.iterator();
+        while (iter.next()) |entry| {
+            const token = entry.key_ptr.*;
+            const completion = entry.value_ptr.*;
+            switch (completion.result) {
+                .success => |payload| {
+                    ctx_base.slotPutString(token, payload.bytes) catch |err| {
+                        runner.mutex.unlock();
+                        return err;
+                    };
+                },
+                .failure => |err| {
+                    ctx_base.last_error = err;
+                },
+            }
+        }
+        runner.releaseResultsLocked();
+        runner.mutex.unlock();
+
+        if (need.continuation) |continuation| {
+            if (self.telemetry_ctx) |t| {
+                t.stepResume(need_sequence, @intFromPtr(continuation), need.mode, need.join);
+            }
+            return try self.executeStepInternal(ctx_base, continuation, depth + 1);
+        }
+        return .Continue;
     }
 };
 
+fn effectRetry(effect: types.Effect) types.Retry {
+    return switch (effect) {
+        inline else => |e| if (@hasField(@TypeOf(e), "retry")) e.retry else .{},
+    };
+}
+
+fn computeRetryBackoffMs(retry: types.Retry, attempt: u8) u64 {
+    if (retry.initial_backoff_ms == 0) return 0;
+    const multiplier: f64 = if (retry.backoff_multiplier > 0.0) @floatCast(retry.backoff_multiplier) else 1.0;
+    const factor = std.math.pow(f64, multiplier, @as(f64, @floatFromInt(attempt)));
+    const raw = @as(f64, @floatFromInt(retry.initial_backoff_ms)) * factor;
+    const capped = if (retry.max_backoff_ms > 0)
+        @min(raw, @as(f64, @floatFromInt(retry.max_backoff_ms)))
+    else
+        raw;
+    var delay: u64 = @intFromFloat(@max(0.0, capped));
+    if (retry.jitter_enabled and delay > 0) {
+        // Bounded +/-25% jitter using fast thread-local PRNG.
+        const max_jitter = @max(@as(u64, 1), delay / 4);
+        const span = max_jitter * 2 + 1;
+        const offset = nextJitterRandom().intRangeLessThan(u64, 0, span);
+        delay = (delay -| max_jitter) + offset;
+    }
+    return delay;
+}
+
 fn effectToken(effect: types.Effect) u32 {
     return switch (effect) {
-        .http_get => |e| e.token,
-        .http_head => |e| e.token,
-        .http_post => |e| e.token,
-        .http_put => |e| e.token,
-        .http_delete => |e| e.token,
-        .http_options => |e| e.token,
-        .http_trace => |e| e.token,
-        .http_connect => |e| e.token,
-        .http_patch => |e| e.token,
-        .tcp_connect => |e| e.token,
-        .tcp_send => |e| e.token,
-        .tcp_receive => |e| e.token,
-        .tcp_send_receive => |e| e.token,
-        .tcp_close => |e| e.token,
-        .grpc_unary_call => |e| e.token,
-        .grpc_server_stream => |e| e.token,
-        .websocket_connect => |e| e.token,
-        .websocket_send => |e| e.token,
-        .websocket_receive => |e| e.token,
-        .db_get => |e| e.token,
-        .db_put => |e| e.token,
-        .db_del => |e| e.token,
-        .db_query => |e| e.token,
-        .db_scan => |e| e.token,
-        .file_json_read => |e| e.token,
-        .file_json_write => |e| e.token,
-        .compute_task => |e| e.token,
-        .accelerator_task => |e| e.token,
-        .kv_cache_get => |e| e.token,
-        .kv_cache_set => |e| e.token,
-        .kv_cache_delete => |e| e.token,
+        inline else => |e| e.token,
     };
 }
 
 fn effectTimeout(effect: types.Effect) u32 {
     return switch (effect) {
-        .http_get => |e| e.timeout_ms,
-        .http_head => |e| e.timeout_ms,
-        .http_post => |e| e.timeout_ms,
-        .http_put => |e| e.timeout_ms,
-        .http_delete => |e| e.timeout_ms,
-        .http_options => |e| e.timeout_ms,
-        .http_trace => |e| e.timeout_ms,
-        .http_connect => |e| e.timeout_ms,
-        .http_patch => |e| e.timeout_ms,
-        .tcp_connect => |e| e.timeout_ms,
-        .tcp_send => |e| e.timeout_ms,
-        .tcp_receive => |e| e.timeout_ms,
-        .tcp_send_receive => |e| e.timeout_ms,
-        .tcp_close => 1000,
-        .grpc_unary_call => |e| e.timeout_ms,
-        .grpc_server_stream => |e| e.timeout_ms,
-        .websocket_connect => |e| e.timeout_ms,
-        .websocket_send => |e| e.timeout_ms,
-        .websocket_receive => |e| e.timeout_ms,
-        .db_get => |e| e.timeout_ms,
-        .db_put => |e| e.timeout_ms,
-        .db_del => |e| e.timeout_ms,
-        .db_query => |e| e.timeout_ms,
-        .db_scan => |e| e.timeout_ms,
-        .file_json_read => 1000,
-        .file_json_write => 1000,
-        .compute_task => |e| e.timeout_ms,
-        .accelerator_task => |e| e.timeout_ms,
-        .kv_cache_get => |e| e.timeout_ms,
-        .kv_cache_set => |e| e.timeout_ms,
-        .kv_cache_delete => |e| e.timeout_ms,
+        inline else => |e| if (@hasField(@TypeOf(e), "timeout_ms")) e.timeout_ms else 1000,
     };
 }
 
 fn effectRequired(effect: types.Effect) bool {
     return switch (effect) {
-        .http_get => |e| e.required,
-        .http_head => |e| e.required,
-        .http_post => |e| e.required,
-        .http_put => |e| e.required,
-        .http_delete => |e| e.required,
-        .http_options => |e| e.required,
-        .http_trace => |e| e.required,
-        .http_connect => |e| e.required,
-        .http_patch => |e| e.required,
-        .tcp_connect => |e| e.required,
-        .tcp_send => |e| e.required,
-        .tcp_receive => |e| e.required,
-        .tcp_send_receive => |e| e.required,
-        .tcp_close => |e| e.required,
-        .grpc_unary_call => |e| e.required,
-        .grpc_server_stream => |e| e.required,
-        .websocket_connect => |e| e.required,
-        .websocket_send => |e| e.required,
-        .websocket_receive => |e| e.required,
-        .db_get => |e| e.required,
-        .db_put => |e| e.required,
-        .db_del => |e| e.required,
-        .db_query => |e| e.required,
-        .db_scan => |e| e.required,
-        .file_json_read => |e| e.required,
-        .file_json_write => |e| e.required,
-        .compute_task => |e| e.required,
-        .accelerator_task => |e| e.required,
-        .kv_cache_get => |e| e.required,
-        .kv_cache_set => |e| e.required,
-        .kv_cache_delete => |e| e.required,
+        inline else => |e| e.required,
     };
 }
 
@@ -1124,18 +1160,7 @@ fn effectTarget(effect: types.Effect) []const u8 {
         .http_delete => |e| e.url,
         .http_options => |e| e.url,
         .http_trace => |e| e.url,
-        .http_connect => |e| e.url,
         .http_patch => |e| e.url,
-        .tcp_connect => |e| e.host,
-        .tcp_send => |e| e.data,
-        .tcp_receive => "",
-        .tcp_send_receive => |e| e.request,
-        .tcp_close => "",
-        .grpc_unary_call => |e| e.endpoint,
-        .grpc_server_stream => |e| e.endpoint,
-        .websocket_connect => |e| e.url,
-        .websocket_send => |e| e.message,
-        .websocket_receive => "",
         .db_get => |e| e.key,
         .db_put => |e| e.key,
         .db_del => |e| e.key,
@@ -1144,7 +1169,6 @@ fn effectTarget(effect: types.Effect) []const u8 {
         .file_json_read => |e| e.path,
         .file_json_write => |e| e.path,
         .compute_task => |e| e.operation,
-        .accelerator_task => |e| e.kernel,
         .kv_cache_get => |e| e.key,
         .kv_cache_set => |e| e.key,
         .kv_cache_delete => |e| e.key,
@@ -1153,7 +1177,7 @@ fn effectTarget(effect: types.Effect) []const u8 {
 
 fn requiresComputePool(effect: types.Effect) bool {
     return switch (effect) {
-        .compute_task, .accelerator_task => true,
+        .compute_task => true,
         else => false,
     };
 }
@@ -1177,17 +1201,6 @@ fn effectQueueFailure(effect: types.Effect, err: anyerror) types.Error {
     };
 }
 
-fn stepQueueFailure(err: anyerror) types.Error {
-    const kind: u16 = switch (err) {
-        reactor_jobs.SubmitError.QueueFull => types.ErrorCode.TooManyRequests,
-        else => types.ErrorCode.UpstreamUnavailable,
-    };
-    return .{
-        .kind = kind,
-        .ctx = .{ .what = "step", .key = @errorName(err) },
-    };
-}
-
 fn countRequiredEffects(effects: []const types.Effect) usize {
     var required: usize = 0;
     for (effects) |effect| {
@@ -1199,14 +1212,8 @@ fn countRequiredEffects(effects: []const types.Effect) usize {
 fn releaseEffectResults(map: *std.AutoHashMap(u32, types.EffectResult)) void {
     var iter = map.iterator();
     while (iter.next()) |entry| {
-        switch (entry.value_ptr.*) {
-            .success => |payload| {
-                if (payload.allocator) |alloc| {
-                    alloc.free(payload.bytes);
-                }
-            },
-            .failure => {},
-        }
+        var res = entry.value_ptr.*;
+        res.deinit();
     }
 }
 
@@ -1243,28 +1250,25 @@ fn failFromCrash(
     return .{ .Fail = failure };
 }
 
-/// Default effect handler that returns dummy results.
-/// Production systems would implement actual HTTP/DB clients.
-pub fn defaultEffectHandler(_: *const types.Effect, _: u32) anyerror!types.EffectResult {
-    // MVP: return a dummy success result
+/// Default effect handler returning an empty success payload.
+pub fn defaultEffectHandler(_: *const types.Effect, _: types.EffectExecOptions) anyerror!types.EffectResult {
     const empty: []u8 = &[_]u8{};
     return .{ .success = .{ .bytes = empty, .allocator = null } };
 }
 
 /// Tests
 pub fn testExecutor() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
     var _executor = Executor.init(allocator, defaultEffectHandler);
     _ = &_executor;
 
-    // Create a minimal context for testing
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    var ctx = try ctx_module.CtxBase.init(allocator, arena.allocator());
+    var ctx = try ctx_module.CtxBase.init(arena.allocator());
     defer ctx.deinit();
 
     slog.info("Executor tests completed successfully", &.{

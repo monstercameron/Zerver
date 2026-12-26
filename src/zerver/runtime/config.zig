@@ -1,5 +1,6 @@
 // src/zerver/runtime/config.zig
 const std = @import("std");
+const runtime_io = @import("io.zig");
 
 /// Application-level runtime configuration loaded from config.json.
 pub const AppConfig = struct {
@@ -148,16 +149,19 @@ const RawAppConfig = struct {
 };
 
 pub fn load(allocator: std.mem.Allocator, path: []const u8) !AppConfig {
-    const file = try std.fs.cwd().openFile(path, .{});
-    defer file.close();
+    const io = runtime_io.io();
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
 
-    const file_size = try file.getEndPos();
+    const file_size = try file.length(io);
     if (file_size > 1_048_576) return error.ConfigTooLarge;
 
-    const buffer = try file.readToEndAlloc(allocator, @intCast(file_size));
+    const buffer = try allocator.alloc(u8, @intCast(file_size));
     defer allocator.free(buffer);
+    const bytes_read = try file.readPositionalAll(io, buffer, 0);
+    const content = buffer[0..bytes_read];
 
-    var parsed = try std.json.parseFromSlice(RawAppConfig, allocator, buffer, .{
+    var parsed = try std.json.parseFromSlice(RawAppConfig, allocator, content, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -479,7 +483,8 @@ fn buildServerConfig(
 fn resolveDatabasePath(allocator: std.mem.Allocator, raw_path: []const u8) ![]u8 {
     if (raw_path.len == 0) return error.MissingDatabasePath;
 
-    const cwd = std.fs.cwd();
+    const io = runtime_io.io();
+    const cwd = std.Io.Dir.cwd();
     const has_separator = std.mem.indexOfAny(u8, raw_path, "/\\") != null;
     const is_absolute = std.fs.path.isAbsolute(raw_path);
 
@@ -492,19 +497,19 @@ fn resolveDatabasePath(allocator: std.mem.Allocator, raw_path: []const u8) ![]u8
     errdefer allocator.free(owned_path);
 
     if (std.fs.path.dirname(owned_path)) |dir_name| {
-        try cwd.makePath(dir_name);
+        try cwd.createDirPath(io, dir_name);
     }
 
-    if (!fileExists(cwd, owned_path) and !is_absolute and !has_separator) {
-        if (fileExists(cwd, raw_path)) {
-            try cwd.rename(raw_path, owned_path);
+    if (!fileExists(cwd, io, owned_path) and !is_absolute and !has_separator) {
+        if (fileExists(cwd, io, raw_path)) {
+            try cwd.rename(raw_path, cwd, owned_path, io);
         }
     }
 
     return owned_path;
 }
 
-fn fileExists(dir: std.fs.Dir, path: []const u8) bool {
-    dir.access(path, .{}) catch return false;
+fn fileExists(dir: std.Io.Dir, io: std.Io, path: []const u8) bool {
+    dir.access(io, path, .{}) catch return false;
     return true;
 }

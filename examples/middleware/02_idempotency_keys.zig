@@ -8,7 +8,7 @@ pub const IdempotencyHelper = struct {
     /// Generate a new idempotency key for this request
     /// Uses a combination of timestamp and random bytes for uniqueness
     pub fn generate(allocator: std.mem.Allocator) ![]const u8 {
-        const now = std.time.nanoTimestamp();
+        const now = zerver.runtime_io.nowNs();
         const random_bytes = try allocator.alloc(u8, 16);
 
         // In production, use a proper CSPRNG
@@ -96,7 +96,7 @@ pub const IdempotencyHelper = struct {
         // 4. Create the effect with the idempotency key
         // This tells the executor to store the result by this key
         return .{
-            .Need = .{
+            .need = .{
                 .effects = &.{
                     zerver.Effect{
                         .db_put = .{
@@ -131,7 +131,7 @@ pub const IdempotencyHelper = struct {
 
 /// Test idempotency helpers
 pub fn testIdempotencyHelpers() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

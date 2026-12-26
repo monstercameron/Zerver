@@ -2,9 +2,7 @@
 const std = @import("std");
 const log = std.log.scoped(.libuv_smoke);
 
-const c = @cImport({
-    @cInclude("uv.h");
-});
+const c = @import("uv_c");
 
 const LibuvError = error{
     LoopInitFailed,

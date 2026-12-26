@@ -14,7 +14,7 @@ test "makeStep produces reusable step wrapper" {
     try std.testing.expectEqual(step_instance.reads.len, 0);
     try std.testing.expectEqual(step_instance.writes.len, 0);
 
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     var ctx = try zerver.CtxBase.init(gpa.allocator());
     defer ctx.deinit();

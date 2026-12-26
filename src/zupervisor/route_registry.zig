@@ -5,28 +5,19 @@
 const std = @import("std");
 const zerver = @import("zerver");
 const slog = zerver.slog;
-const step_pipeline = @import("step_pipeline.zig");
 const slot_effect_dll = @import("slot_effect_dll.zig");
 
-/// HTTP method enumeration
-pub const HttpMethod = enum(c_int) {
-    GET = 0,
-    POST = 1,
-    PUT = 2,
-    DELETE = 3,
-    PATCH = 4,
-    HEAD = 5,
-    OPTIONS = 6,
-};
+/// HTTP method enumeration matching canonical zerver.dll_abi.Method
+pub const HttpMethod = zerver.dll_abi.Method;
 
 /// Route handler types
 pub const RouteHandler = union(enum) {
-    /// Legacy step-based handler
+    /// Legacy step-based handler (C ABI)
     step_pipeline: struct {
-        handler: *const fn (*anyopaque, *anyopaque) callconv(.c) c_int,
+        handler: zerver.dll_abi.HandlerFn,
     },
 
-    /// New slot-effect handler
+    /// Slot-effect handler (C ABI)
     slot_effect: struct {
         handler: slot_effect_dll.SlotEffectHandlerFn,
     },
@@ -51,12 +42,12 @@ pub const Route = struct {
 pub const RouteRegistry = struct {
     allocator: std.mem.Allocator,
     routes: std.ArrayList(Route),
-    mutex: std.Thread.Mutex,
+    mutex: zerver.runtime_io.Mutex,
 
     pub fn init(allocator: std.mem.Allocator) RouteRegistry {
         return .{
             .allocator = allocator,
-            .routes = std.ArrayList(Route){},
+            .routes = .empty,
             .mutex = .{},
         };
     }
@@ -79,7 +70,7 @@ pub const RouteRegistry = struct {
         self: *RouteRegistry,
         method: HttpMethod,
         path: []const u8,
-        handler: *const fn (*anyopaque, *anyopaque) callconv(.c) c_int,
+        handler: zerver.dll_abi.HandlerFn,
     ) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -137,7 +128,7 @@ pub const RouteRegistry = struct {
     ) !void {
         for (routes) |route| {
             const path = route.path[0..route.path_len];
-            const method: HttpMethod = @enumFromInt(route.method);
+            const method: HttpMethod = @fromBackingInt(route.method);
 
             var metadata: ?Route.RouteMetadata = null;
             if (route.metadata) |meta| {
@@ -154,18 +145,25 @@ pub const RouteRegistry = struct {
         }
     }
 
-    /// Path parameter storage
+    /// Path parameter storage (values are NUL-terminated for C ABI safety)
     pub const PathParams = struct {
         names: []const []const u8,
-        values: []const []const u8,
+        values: []const [:0]const u8,
 
-        pub fn get(self: *const PathParams, name: []const u8) ?[]const u8 {
+        pub fn get(self: *const PathParams, name: []const u8) ?[:0]const u8 {
             for (self.names, 0..) |param_name, i| {
                 if (std.mem.eql(u8, param_name, name)) {
                     return self.values[i];
                 }
             }
             return null;
+        }
+
+        pub fn deinit(self: *const PathParams, allocator: std.mem.Allocator) void {
+            for (self.names) |name| allocator.free(name);
+            for (self.values) |value| allocator.free(value);
+            if (self.names.len > 0) allocator.free(self.names);
+            if (self.values.len > 0) allocator.free(self.values);
         }
     };
 
@@ -232,19 +230,23 @@ pub const RouteRegistry = struct {
         var pattern_parts = std.mem.splitScalar(u8, pattern, '/');
         var path_parts = std.mem.splitScalar(u8, path, '/');
 
-        var param_names = std.ArrayList([]const u8){};
+        var param_names: std.ArrayList([]const u8) = .empty;
         defer param_names.deinit(allocator);
-        var param_values = std.ArrayList([]const u8){};
+        var param_values: std.ArrayList([:0]const u8) = .empty;
         defer param_values.deinit(allocator);
 
         while (pattern_parts.next()) |pattern_part| {
-            const path_part = path_parts.next() orelse return null;
+            const path_part = path_parts.next() orelse {
+                for (param_names.items) |name| allocator.free(name);
+                for (param_values.items) |value| allocator.free(value);
+                return null;
+            };
 
             if (pattern_part.len > 2 and pattern_part[0] == '{' and pattern_part[pattern_part.len - 1] == '}') {
-                // This is a parameter
+                // This is a parameter (NUL-terminated for C ABI getPathParam safety)
                 const param_name = pattern_part[1 .. pattern_part.len - 1];
                 try param_names.append(allocator, try allocator.dupe(u8, param_name));
-                try param_values.append(allocator, try allocator.dupe(u8, path_part));
+                try param_values.append(allocator, try allocator.dupeSentinel(u8, path_part, 0));
             } else {
                 // This must be an exact match
                 if (!std.mem.eql(u8, pattern_part, path_part)) {
@@ -318,7 +320,7 @@ pub const Dispatcher = struct {
 
 
         return switch (route.handler) {
-            .step_pipeline => |h| h.handler(request, response),
+            .step_pipeline => |h| h.handler(@ptrCast(request), @ptrCast(response)),
             .slot_effect => |h| blk: {
                 const adapter = self.bridge.buildAdapter(self.registry);
                 break :blk h.handler(&adapter, request, response);
@@ -347,7 +349,7 @@ test "RouteRegistry - step route registration" {
     defer registry.deinit();
 
     const Handler = struct {
-        fn handle(_: *anyopaque, _: *anyopaque) callconv(.c) c_int {
+        fn handle(_: *zerver.dll_abi.RequestContext, _: *zerver.dll_abi.ResponseBuilder) callconv(.c) c_int {
             return 0;
         }
     };
@@ -396,7 +398,7 @@ test "RouteRegistry - route lookup" {
     defer registry.deinit();
 
     const Handler = struct {
-        fn handle(_: *anyopaque, _: *anyopaque) callconv(.c) c_int {
+        fn handle(_: *zerver.dll_abi.RequestContext, _: *zerver.dll_abi.ResponseBuilder) callconv(.c) c_int {
             return 0;
         }
     };
@@ -420,7 +422,7 @@ test "Dispatcher - initialization" {
     var registry = RouteRegistry.init(testing.allocator);
     defer registry.deinit();
 
-    var bridge = try slot_effect_dll.SlotEffectBridge.init(testing.allocator);
+    var bridge = try slot_effect_dll.SlotEffectBridge.init(testing.allocator, ":memory:");
     defer bridge.deinit();
 
     const dispatcher = Dispatcher.init(testing.allocator, &registry, &bridge);

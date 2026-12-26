@@ -19,8 +19,8 @@ threadlocal var g_effect_dispatcher: ?*effectors.EffectDispatcher = null;
 threadlocal var g_effect_context: ?effectors.Context = null;
 
 /// Effect handler that uses the thread-local dispatcher and context
-fn realEffectHandler(effect: *const types.Effect, timeout_ms: u32) anyerror!executor_module.EffectResult {
-    _ = timeout_ms; // TODO: Use timeout_ms in dispatch
+fn realEffectHandler(effect: *const types.Effect, opts: zerver.EffectExecOptions) anyerror!executor_module.EffectResult {
+    _ = opts;
 
     const dispatcher = g_effect_dispatcher orelse return error.NoEffectDispatcher;
     var ctx = g_effect_context orelse return error.NoEffectContext;
@@ -39,7 +39,7 @@ pub fn executePipeline(
     route_match: *const zerver.Router.RouteMatch,
     runtime_resources: *RuntimeResources,
 ) !ipc_types.IPCResponse {
-    const start_time: i64 = @intCast(std.time.nanoTimestamp());
+    const start_time: i64 = @intCast(zerver.runtime_io.nowNs());
 
     // Get effect dispatcher from runtime resources and store in thread-local
     g_effect_dispatcher = runtime_resources.reactorEffectDispatcher() orelse {
@@ -191,7 +191,7 @@ fn decisionToIPCResponse(
     // Extract body
     const body = switch (done.body) {
         .complete => |html| try allocator.dupe(u8, html),
-        .streaming => |_| try allocator.dupe(u8, "{\"error\":\"Streaming not yet supported\"}"),
+        .streaming => try allocator.dupe(u8, "{\"error\":\"Streaming not yet supported\"}"),
     };
 
     // Convert headers
@@ -203,7 +203,7 @@ fn decisionToIPCResponse(
         };
     }
 
-    const duration_us: u64 = @intCast(@divTrunc(std.time.nanoTimestamp() - start_time, 1000));
+    const duration_us: u64 = @intCast(@divTrunc(zerver.runtime_io.nowNs() - start_time, 1000));
 
     return .{
         .request_id = request_id,
@@ -233,7 +233,7 @@ fn errorToIPCResponse(
         .value = try allocator.dupe(u8, "application/json"),
     };
 
-    const duration_us: u64 = @intCast(@divTrunc(std.time.nanoTimestamp() - start_time, 1000));
+    const duration_us: u64 = @intCast(@divTrunc(zerver.runtime_io.nowNs() - start_time, 1000));
 
     return .{
         .request_id = request_id,

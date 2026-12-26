@@ -37,7 +37,7 @@ fn error_handler(ctx: *zerver.CtxBase) !zerver.Decision {
     );
 
     const error_ctx: domain.ErrorContext = .{
-        .error_code = @enumFromInt(error_info.kind),
+        .error_code = @fromBackingInt(error_info.kind),
         .message = error_info.ctx.what,
         .resource = error_info.ctx.key,
     };
@@ -85,10 +85,9 @@ fn mock_effect_handler(effect: *const zerver.Effect, timeout_ms: u32) anyerror!z
 // SERVER INITIALIZATION
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    zerver.runtime_io.setGlobalIo(init.io);
+    const allocator = init.gpa;
 
     var server = zerver.server.Server.init(allocator);
     defer server.deinit();
@@ -101,17 +100,17 @@ pub fn main() !void {
     // ─────────────────────────────────────────────────────────────────────────
 
     // Global middleware: applied to all routes
-    var global_mw = std.ArrayList(zerver.Step).init(allocator);
-    defer global_mw.deinit();
-    try global_mw.append(.{ .function = middleware.mw_logging });
-    try global_mw.append(.{ .function = middleware.mw_operation_latency });
+    var global_mw: std.ArrayList(zerver.Step) = .empty;
+    defer global_mw.deinit(allocator);
+    try global_mw.append(allocator, .{ .function = middleware.mw_logging });
+    try global_mw.append(allocator, .{ .function = middleware.mw_operation_latency });
 
     // Protected middleware: requires authentication
-    var protected_mw = std.ArrayList(zerver.Step).init(allocator);
-    defer protected_mw.deinit();
-    try protected_mw.appendSlice(global_mw.items);
-    try protected_mw.append(.{ .function = middleware.mw_authenticate });
-    try protected_mw.append(.{ .function = middleware.mw_rate_limit });
+    var protected_mw: std.ArrayList(zerver.Step) = .empty;
+    defer protected_mw.deinit(allocator);
+    try protected_mw.appendSlice(allocator, global_mw.items);
+    try protected_mw.append(allocator, .{ .function = middleware.mw_authenticate });
+    try protected_mw.append(allocator, .{ .function = middleware.mw_rate_limit });
 
     // ─────────────────────────────────────────────────────────────────────────
     // Routes
@@ -170,7 +169,7 @@ pub fn main() !void {
     // ─────────────────────────────────────────────────────────────────────────
 
     // Print banner
-    try std.io.getStdOut().writeAll(
+    std.debug.print(
         \\ 
         \\╔══════════════════════════════════════════════════════════════════════════════╗
         \\║ Zerver Advanced Example: Todos Product (DDD + CQRS)                         ║
@@ -184,7 +183,7 @@ pub fn main() !void {
         \\
         \\═══════════════════════════════════════════════════════════════════════════════
         \\
-    );
+    , .{});
 
     // Test 1: List todos
     std.debug.print("Test 1: GET /todos\n", .{});
@@ -227,10 +226,10 @@ pub fn main() !void {
     const res5 = try server.handleRequest(&req5);
     std.debug.print("  Status: {d}\n  Body: {s}\n\n", .{ res5.status, res5.body });
 
-    try std.io.getStdOut().writeAll(
+    std.debug.print(
         \\═══════════════════════════════════════════════════════════════════════════════
         \\
         \\ Example completed! Ready for Phase 2 with async/await support.
         \\
-    );
+    , .{});
 }

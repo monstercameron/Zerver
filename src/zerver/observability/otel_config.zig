@@ -1,5 +1,6 @@
 // src/zerver/observability/otel_config.zig
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Configuration for OpenTelemetry behavior, primarily controlling span promotion thresholds.
 pub const OtelConfig = struct {
@@ -47,15 +48,30 @@ pub const OtelConfig = struct {
     }
 };
 
+fn getEnvAlloc(allocator: std.mem.Allocator, key: []const u8) ?[]u8 {
+    if (builtin.os.tag == .windows) {
+        const env: std.process.Environ = .{ .block = .global };
+        return env.getAlloc(allocator, key) catch null;
+    } else if (builtin.link_libc) {
+        const key_z = allocator.dupeSentinel(u8, key, 0) catch return null;
+        defer allocator.free(key_z);
+        const val_ptr = std.c.getenv(key_z.ptr) orelse return null;
+        return allocator.dupe(u8, std.mem.span(val_ptr)) catch null;
+    }
+    return null;
+}
+
 /// Parse environment variable as u32, return default if not found or invalid.
 fn parseEnvU32(key: []const u8, default: u32) u32 {
-    const value = std.posix.getenv(key) orelse return default;
+    const value = getEnvAlloc(std.heap.page_allocator, key) orelse return default;
+    defer std.heap.page_allocator.free(value);
     return std.fmt.parseInt(u32, value, 10) catch default;
 }
 
 /// Parse environment variable as bool (1=true, 0=false), return default if not found.
 fn parseEnvBool(key: []const u8, default: bool) bool {
-    const value = std.posix.getenv(key) orelse return default;
+    const value = getEnvAlloc(std.heap.page_allocator, key) orelse return default;
+    defer std.heap.page_allocator.free(value);
     if (std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "true")) {
         return true;
     }
@@ -68,9 +84,8 @@ fn parseEnvBool(key: []const u8, default: bool) bool {
 /// Parse environment variable as string, return default if not found.
 /// Caller owns the returned memory if it's not the default.
 fn parseEnvString(allocator: std.mem.Allocator, key: []const u8, default: []const u8) []const u8 {
-    const value = std.posix.getenv(key) orelse return default;
-    // Allocate and return copy to ensure consistent ownership
-    return allocator.dupe(u8, value) catch default;
+    const value = getEnvAlloc(allocator, key) orelse return default;
+    return value;
 }
 
 test "OtelConfig defaults" {

@@ -1,24 +1,22 @@
 // examples/slot_effect_simple_demo.zig
-/// Minimal self-contained demonstration of slot-effect core concepts
-/// Shows: slot schema → pipeline steps → pure execution
+/// Minimal self-contained demonstration of Zerver's canonical slot-effect engine.
+/// Shows: SlotSchema -> typed CtxView steps -> routeChecked -> Executor -> Tracer.formatTimeline.
 
 const std = @import("std");
-const slot_effect = @import("slot_effect");
+const zerver = @import("zerver");
 
 // ============================================================================
 // 1. Define Slot Schema
 // ============================================================================
 
-/// Slots for a simple calculator pipeline
-const CalcSlot = enum {
-    input_a,      // First number
-    input_b,      // Second number
-    operation,    // Operation to perform
-    result,       // Calculated result
-    formatted,    // Formatted output string
+const CalcSlot = enum(u32) {
+    input_a = 1,
+    input_b = 2,
+    operation = 3,
+    result = 4,
+    formatted = 5,
 };
 
-/// Type mapping for each slot
 fn calcSlotType(comptime slot: CalcSlot) type {
     return switch (slot) {
         .input_a => f64,
@@ -29,47 +27,37 @@ fn calcSlotType(comptime slot: CalcSlot) type {
     };
 }
 
-/// Schema instance for compile-time validation
-const CalcSchema = slot_effect.SlotSchema(CalcSlot, calcSlotType);
+const CalcSchema = zerver.SlotSchema(CalcSlot, calcSlotType);
 
 // ============================================================================
-// 2. Define Pipeline Steps
+// 2. Define Pure Pipeline Steps with Typed CtxView Permissions
 // ============================================================================
 
-/// Step 1: Initialize inputs
-fn initializeStep(ctx: *slot_effect.CtxBase) !slot_effect.Decision {
-    const Ctx = slot_effect.CtxView(.{
-        .SlotEnum = CalcSlot,
-        .slotTypeFn = calcSlotType,
-        .reads = &[_]CalcSlot{},
-        .writes = &[_]CalcSlot{ .input_a, .input_b, .operation },
-    });
+const InitView = zerver.CtxView(.{
+    .slotTypeFn = calcSlotType,
+    .reads = &.{},
+    .writes = &.{ CalcSlot.input_a, CalcSlot.input_b, CalcSlot.operation },
+});
 
-    var view = Ctx{ .base = ctx };
-
-    // Set input values
-    try view.put(.input_a, 42.0);
-    try view.put(.input_b, 8.0);
-    try view.put(.operation, "add");
+fn initializeStep(ctx: *InitView) !zerver.Decision {
+    try ctx.put(.input_a, 42.0);
+    try ctx.put(.input_b, 8.0);
+    try ctx.put(.operation, "add");
 
     std.debug.print("[Step 1] Initialized: a=42.0, b=8.0, op=add\n", .{});
-    return slot_effect.continue_();
+    return zerver.continue_();
 }
 
-/// Step 2: Perform calculation
-fn calculateStep(ctx: *slot_effect.CtxBase) !slot_effect.Decision {
-    const Ctx = slot_effect.CtxView(.{
-        .SlotEnum = CalcSlot,
-        .slotTypeFn = calcSlotType,
-        .reads = &[_]CalcSlot{ .input_a, .input_b, .operation },
-        .writes = &[_]CalcSlot{.result},
-    });
+const CalcView = zerver.CtxView(.{
+    .slotTypeFn = calcSlotType,
+    .reads = &.{ CalcSlot.input_a, CalcSlot.input_b, CalcSlot.operation },
+    .writes = &.{CalcSlot.result},
+});
 
-    var view = Ctx{ .base = ctx };
-
-    const a = try view.require(.input_a);
-    const b = try view.require(.input_b);
-    const op = try view.require(.operation);
+fn calculateStep(ctx: *CalcView) !zerver.Decision {
+    const a = try ctx.require(.input_a);
+    const b = try ctx.require(.input_b);
+    const op = try ctx.require(.operation);
 
     const result = if (std.mem.eql(u8, op, "add"))
         a + b
@@ -80,169 +68,132 @@ fn calculateStep(ctx: *slot_effect.CtxBase) !slot_effect.Decision {
     else if (std.mem.eql(u8, op, "divide"))
         a / b
     else
-        return slot_effect.fail(.InvalidInput, "operation", "Unknown operation");
+        return zerver.fail(zerver.ErrorCode.BadRequest, "operation", "unknown_operation");
 
-    try view.put(.result, result);
-
+    try ctx.put(.result, result);
     std.debug.print("[Step 2] Calculated: {d} {s} {d} = {d}\n", .{ a, op, b, result });
-    return slot_effect.continue_();
+    return zerver.continue_();
 }
 
-/// Step 3: Format result and return response
-fn formatStep(ctx: *slot_effect.CtxBase) !slot_effect.Decision {
-    const Ctx = slot_effect.CtxView(.{
-        .SlotEnum = CalcSlot,
-        .slotTypeFn = calcSlotType,
-        .reads = &[_]CalcSlot{ .input_a, .input_b, .operation, .result },
-        .writes = &[_]CalcSlot{.formatted},
-    });
+const FormatView = zerver.CtxView(.{
+    .slotTypeFn = calcSlotType,
+    .reads = &.{ CalcSlot.input_a, CalcSlot.input_b, CalcSlot.operation, CalcSlot.result },
+    .writes = &.{CalcSlot.formatted},
+});
 
-    var view = Ctx{ .base = ctx };
-
-    const a = try view.require(.input_a);
-    const b = try view.require(.input_b);
-    const op = try view.require(.operation);
-    const result = try view.require(.result);
+fn formatStep(ctx: *FormatView) !zerver.Decision {
+    const a = try ctx.require(.input_a);
+    const b = try ctx.require(.input_b);
+    const op = try ctx.require(.operation);
+    const result = try ctx.require(.result);
 
     const formatted = try std.fmt.allocPrint(
-        ctx.arenaAllocator(),
+        ctx.base.allocator,
         "{d} {s} {d} = {d}",
         .{ a, op, b, result },
     );
-
-    try view.put(.formatted, formatted);
+    try ctx.put(.formatted, formatted);
 
     std.debug.print("[Step 3] Formatted: {s}\n", .{formatted});
 
-    // Build HTTP response
-    const json_body = try std.fmt.allocPrint(
-        ctx.arenaAllocator(),
-        "{{\"result\":{d},\"expression\":\"{s}\"}}",
-        .{ result, formatted },
-    );
-
-    var response = slot_effect.Response.init(
-        200,
-        slot_effect.Body{ .complete = json_body },
-    );
-
-    try response.addHeader(ctx.allocator, "Content-Type", "application/json");
-
-    return slot_effect.done(response);
+    return try ctx.base.jsonResponse(200, .{
+        .result = result,
+        .expression = formatted,
+    });
 }
 
 // ============================================================================
-// 3. Simple Pipeline Executor
+// 3. Comptime-Validated Route Pipeline
 // ============================================================================
 
-fn executePipeline(
-    allocator: std.mem.Allocator,
-    ctx: *slot_effect.CtxBase,
-    steps: []const slot_effect.StepSpec,
-) !slot_effect.Response {
-    var interpreter = slot_effect.Interpreter.init(steps);
+const pipeline_steps = [_]zerver.Step{
+    zerver.step("initialize", initializeStep),
+    zerver.step("calculate", calculateStep),
+    zerver.step("format", formatStep),
+};
 
-    const decision = try interpreter.evalUntilNeedOrDone(ctx);
+const calc_route = zerver.routeChecked(.{ .steps = &pipeline_steps });
 
-    return switch (decision) {
-        .Done => |response| response,
-        .Fail => |err| blk: {
-            std.debug.print("Pipeline failed: {s} (code {s})\n", .{ err.reason, err.code });
-
-            const error_json = try std.fmt.allocPrint(
-                allocator,
-                "{{\"error\":\"{s}\",\"code\":\"{s}\"}}",
-                .{ err.reason, err.code },
-            );
-
-            var response = slot_effect.Response.init(
-                400, // Bad Request for validation/input errors
-                slot_effect.Body{ .complete = error_json },
-            );
-
-            try response.addHeader(allocator, "Content-Type", "application/json");
-
-            break :blk response;
-        },
-        .need => |_| {
-            return error.UnexpectedEffect;
-        },
-        .Continue => {
-            return error.UnexpectedContinue;
-        },
-    };
+fn noopEffectHandler(
+    effect: *const zerver.Effect,
+    opts: zerver.EffectExecOptions,
+) anyerror!zerver.EffectResult {
+    _ = opts;
+    return .{ .failure = .{
+        .kind = zerver.ErrorCode.NotImplemented,
+        .ctx = .{ .what = "effect", .key = @tagName(effect.*) },
+    } };
 }
 
 // ============================================================================
 // 4. Main Demo
 // ============================================================================
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    zerver.runtime_io.setGlobalIo(init.io);
+    const allocator = init.gpa;
 
-    std.debug.print("\n=== Slot-Effect Simple Demo ===\n\n", .{});
+    std.debug.print("\n=== Zerver Slot-Effect Simple Demo ===\n\n", .{});
 
-    // Verify schema exhaustiveness (compile-time check)
     CalcSchema.verifyExhaustive();
-    std.debug.print("✓ Schema verified: all slots have types\n\n", .{});
+    std.debug.print("[ok] Schema verified exhaustively at compile time\n", .{});
+    std.debug.print("[ok] Pipeline validated with routeChecked ({d} steps)\n\n", .{calc_route.steps.len});
 
-    // Create context
-    var ctx = try slot_effect.CtxBase.init(allocator, "calc-001");
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    var ctx = try zerver.CtxBase.init(arena.allocator());
     defer ctx.deinit();
+    ctx.setRequestId("calc-001");
 
-    std.debug.print("✓ Created context: {s}\n\n", .{ctx.request_id});
+    var tracer = zerver.Tracer.init(allocator);
+    defer tracer.deinit();
+    ctx.tracer = &tracer;
 
-    // Define pipeline with step metadata
-    const pipeline_steps = [_]slot_effect.StepSpec{
-        .{
-            .name = "initialize",
-            .fn_ptr = initializeStep,
-            .reads = &[_]u32{},
-            .writes = &[_]u32{ @intFromEnum(CalcSlot.input_a), @intFromEnum(CalcSlot.input_b), @intFromEnum(CalcSlot.operation) },
-        },
-        .{
-            .name = "calculate",
-            .fn_ptr = calculateStep,
-            .reads = &[_]u32{ @intFromEnum(CalcSlot.input_a), @intFromEnum(CalcSlot.input_b), @intFromEnum(CalcSlot.operation) },
-            .writes = &[_]u32{ @intFromEnum(CalcSlot.result) },
-        },
-        .{
-            .name = "format",
-            .fn_ptr = formatStep,
-            .reads = &[_]u32{ @intFromEnum(CalcSlot.input_a), @intFromEnum(CalcSlot.input_b), @intFromEnum(CalcSlot.operation), @intFromEnum(CalcSlot.result) },
-            .writes = &[_]u32{ @intFromEnum(CalcSlot.formatted) },
-        },
-    };
+    var exec = zerver.Executor.init(arena.allocator(), noopEffectHandler);
 
-    std.debug.print("✓ Pipeline defined with {d} steps\n\n", .{pipeline_steps.len});
     std.debug.print("--- Executing Pipeline ---\n\n", .{});
+    tracer.recordRequestStart();
 
-    // Execute pipeline
-    const response = try executePipeline(allocator, &ctx, &pipeline_steps);
+    var final_response: zerver.Response = .{ .status = 500, .body = .{ .complete = "" } };
+    for (calc_route.steps) |s| {
+        tracer.recordStepStart(s.name);
+        const decision = try exec.executeStep(&ctx, s.call);
+        tracer.recordStepEnd(s.name, @tagName(decision));
+
+        switch (decision) {
+            .Continue => continue,
+            .Done => |resp| {
+                final_response = resp;
+                break;
+            },
+            .Fail => |err| {
+                final_response = .{
+                    .status = err.kind,
+                    .headers = &.{.{ .name = "Content-Type", .value = "application/json" }},
+                    .body = .{ .complete = ctx.bufFmt("{{\"error\":\"{s}\",\"key\":\"{s}\"}}", .{ err.ctx.what, err.ctx.key }) },
+                };
+                break;
+            },
+            .need => return error.UnexpectedEffect,
+        }
+    }
+    tracer.recordRequestEnd();
 
     std.debug.print("\n--- Pipeline Complete ---\n\n", .{});
     std.debug.print("Final Response:\n", .{});
-    std.debug.print("  Status: {d}\n", .{response.status});
-    std.debug.print("  Headers: {d}\n", .{response.headers_count});
-    for (response.headers_inline[0..response.headers_count]) |maybe_header| {
-        if (maybe_header) |header| {
-            std.debug.print("    {s}: {s}\n", .{ header.name, header.value });
-        }
+    std.debug.print("  Status: {d}\n", .{final_response.status});
+    std.debug.print("  Headers: {d}\n", .{final_response.headers.len});
+    for (final_response.headers) |header| {
+        std.debug.print("    {s}: {s}\n", .{ header.name, header.value });
     }
-    const body_content = switch (response.body) {
+    const body_content = switch (final_response.body) {
         .complete => |content| content,
         .streaming => "(streaming)",
     };
-    std.debug.print("  Body: {s}\n", .{body_content});
+    std.debug.print("  Body: {s}\n\n", .{body_content});
 
-    std.debug.print("\n=== Demo Complete ===\n\n", .{});
-    std.debug.print("Key Features Demonstrated:\n", .{});
-    std.debug.print("  ✓ Type-safe slot operations (compile-time validation)\n", .{});
-    std.debug.print("  ✓ Pure pipeline steps (no side effects)\n", .{});
-    std.debug.print("  ✓ Context-based slot storage\n", .{});
-    std.debug.print("  ✓ HTTP response building\n", .{});
-    std.debug.print("  ✓ Error handling with Fail decision\n", .{});
-    std.debug.print("\n", .{});
+    const timeline = try tracer.formatTimeline(allocator);
+    defer allocator.free(timeline);
+    std.debug.print("{s}\n", .{timeline});
 }

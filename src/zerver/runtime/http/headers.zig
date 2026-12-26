@@ -176,23 +176,72 @@ pub fn qAllowsSelection(params: []const u8, allocator: std.mem.Allocator) bool {
     return allows;
 }
 
-pub fn mediaMatchesTextPlain(media: []const u8) bool {
+pub const default_request_content_types = [_][]const u8{
+    "text/plain",
+    "application/json",
+    "application/x-www-form-urlencoded",
+    "text/html",
+    "application/octet-stream",
+};
+
+fn isTchar(ch: u8) bool {
+    return switch (ch) {
+        '0'...'9', 'A'...'Z', 'a'...'z', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+        else => false,
+    };
+}
+
+fn isValidToken(token: []const u8) bool {
+    if (token.len == 0) return false;
+    for (token) |ch| {
+        if (!isTchar(ch)) return false;
+    }
+    return true;
+}
+
+fn isValidMediaTypeSyntax(media: []const u8) bool {
+    const slash_idx = std.mem.indexOfScalar(u8, media, '/') orelse return false;
+    if (std.mem.indexOfScalarPos(u8, media, slash_idx + 1, '/') != null) return false;
+    const type_part = media[0..slash_idx];
+    const subtype_part = media[slash_idx + 1 ..];
+    return isValidToken(type_part) and isValidToken(subtype_part);
+}
+
+pub fn isStructuredJsonSuffix(media: []const u8) bool {
+    if (!isValidMediaTypeSyntax(media)) return false;
+    const slash_idx = std.mem.indexOfScalar(u8, media, '/') orelse return false;
+    const subtype_part = media[slash_idx + 1 ..];
+    const suffix = "+json";
+    if (subtype_part.len <= suffix.len) return false;
+    return std.ascii.endsWithIgnoreCase(subtype_part, suffix);
+}
+
+pub fn mediaTypeMatches(media: []const u8, allowed: []const u8) bool {
     if (std.ascii.eqlIgnoreCase(media, "*/*")) {
         return true;
     }
 
     const slash_idx = std.mem.indexOfScalar(u8, media, '/') orelse return false;
+    if (std.mem.indexOfScalarPos(u8, media, slash_idx + 1, '/') != null) return false;
+    const allowed_slash_idx = std.mem.indexOfScalar(u8, allowed, '/') orelse return false;
+
     const type_part = media[0..slash_idx];
     const subtype_part = media[slash_idx + 1 ..];
+    const allowed_type = allowed[0..allowed_slash_idx];
+    const allowed_subtype = allowed[allowed_slash_idx + 1 ..];
 
-    if (!std.ascii.eqlIgnoreCase(type_part, "text")) {
+    if (!std.ascii.eqlIgnoreCase(type_part, allowed_type)) {
         return false;
     }
 
-    return std.ascii.eqlIgnoreCase(subtype_part, "plain") or std.ascii.eqlIgnoreCase(subtype_part, "*");
+    return std.ascii.eqlIgnoreCase(subtype_part, allowed_subtype) or std.ascii.eqlIgnoreCase(subtype_part, "*");
 }
 
-pub fn acceptsTextPlain(values: []const []const u8, allocator: std.mem.Allocator) bool {
+pub fn mediaMatchesTextPlain(media: []const u8) bool {
+    return mediaTypeMatches(media, "text/plain");
+}
+
+pub fn acceptsMediaTypes(values: []const []const u8, allowed_types: []const []const u8, allocator: std.mem.Allocator) bool {
     // TODO: Preference ordering is ignored; we only check allow/deny. Consider returning a quality score for selection.
     var token_buffer = std.ArrayList(u8).initCapacity(allocator, 0) catch return false;
     defer token_buffer.deinit(allocator);
@@ -215,13 +264,21 @@ pub fn acceptsTextPlain(values: []const []const u8, allocator: std.mem.Allocator
             const media = if (semicolon_idx) |idx| std.mem.trim(u8, sanitized[0..idx], " \t") else sanitized;
             const params = if (semicolon_idx) |idx| sanitized[idx + 1 ..] else "";
 
-            if (qAllowsSelection(params, allocator) and mediaMatchesTextPlain(media)) {
-                return true;
+            if (qAllowsSelection(params, allocator)) {
+                for (allowed_types) |allowed| {
+                    if (mediaTypeMatches(media, allowed)) {
+                        return true;
+                    }
+                }
             }
         }
     }
 
     return !saw_media;
+}
+
+pub fn acceptsTextPlain(values: []const []const u8, allocator: std.mem.Allocator) bool {
+    return acceptsMediaTypes(values, &.{"text/plain"}, allocator);
 }
 
 pub fn languageMatchesEnglish(language_range: []const u8) bool {
@@ -270,12 +327,32 @@ pub fn acceptLanguageAllowsEnglish(values: []const []const u8, allocator: std.me
     return !saw_language;
 }
 
-pub fn contentTypeMatchesTextPlain(value: []const u8, quoted_buffer: *std.ArrayList(u8), allocator: std.mem.Allocator) bool {
-    // TODO: Grammar: parse media type per RFC BNF; handle parameters order-insensitively and ignore unknown params safely.
+pub fn contentTypeMatchesAllowed(
+    value: []const u8,
+    allowed_types: []const []const u8,
+    allow_json_suffix: bool,
+    quoted_buffer: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+) bool {
+    // TODO: Grammar: parse full RFC 9110 media-type BNF (including quoted parameter values containing semicolons/commas).
     const semicolon_idx = std.mem.indexOfScalar(u8, value, ';');
     const media_token = if (semicolon_idx) |idx| std.mem.trim(u8, value[0..idx], " \t") else std.mem.trim(u8, value, " \t");
 
-    if (!std.ascii.eqlIgnoreCase(media_token, "text/plain")) {
+    if (!isValidMediaTypeSyntax(media_token)) {
+        return false;
+    }
+
+    var matched = false;
+    for (allowed_types) |allowed| {
+        if (std.ascii.eqlIgnoreCase(media_token, allowed)) {
+            matched = true;
+            break;
+        }
+    }
+    if (!matched and allow_json_suffix) {
+        matched = isStructuredJsonSuffix(media_token);
+    }
+    if (!matched) {
         return false;
     }
 
@@ -284,35 +361,47 @@ pub fn contentTypeMatchesTextPlain(value: []const u8, quoted_buffer: *std.ArrayL
     }
 
     const params = value[semicolon_idx.? + 1 ..];
-    var charset_allowed: ?bool = null;
+    var charset_seen = false;
 
     var param_it = std.mem.splitSequence(u8, params, ";");
     while (param_it.next()) |param_segment| {
         const trimmed = std.mem.trim(u8, param_segment, " \t");
         if (trimmed.len == 0) continue;
 
-        const eq_idx = std.mem.indexOfScalar(u8, trimmed, '=') orelse continue;
+        const eq_idx = std.mem.indexOfScalar(u8, trimmed, '=') orelse return false;
         const name = std.mem.trim(u8, trimmed[0..eq_idx], " \t");
         const raw_value = std.mem.trim(u8, trimmed[eq_idx + 1 ..], " \t");
 
+        if (!isValidToken(name) or raw_value.len == 0) {
+            return false;
+        }
+
         if (std.ascii.eqlIgnoreCase(name, "charset")) {
+            if (charset_seen) {
+                return false;
+            }
             const normalized = normalizeQuotedString(raw_value, quoted_buffer, allocator) catch return false;
             if (!std.ascii.eqlIgnoreCase(normalized, "utf-8")) {
                 return false;
             }
-            charset_allowed = true;
+            charset_seen = true;
         }
-    }
-
-    if (charset_allowed) |allowed| {
-        return allowed;
     }
 
     return true;
 }
 
-pub fn contentTypeAllowsTextPlain(values: []const []const u8, allocator: std.mem.Allocator) bool {
-    // TODO: Multiple Content-Type values are invalid; current code rejects them — add explicit error path at call sites (415/400).
+pub fn contentTypeMatchesTextPlain(value: []const u8, quoted_buffer: *std.ArrayList(u8), allocator: std.mem.Allocator) bool {
+    return contentTypeMatchesAllowed(value, &.{"text/plain"}, false, quoted_buffer, allocator);
+}
+
+pub fn contentTypeAllowsMediaTypes(
+    values: []const []const u8,
+    allowed_types: []const []const u8,
+    allow_json_suffix: bool,
+    allocator: std.mem.Allocator,
+) bool {
+    // Multiple Content-Type tokens or header lines are invalid and rejected.
     var saw_token = false;
     var token_buffer = std.ArrayList(u8).initCapacity(allocator, 0) catch return false;
     defer token_buffer.deinit(allocator);
@@ -334,13 +423,21 @@ pub fn contentTypeAllowsTextPlain(values: []const []const u8, allocator: std.mem
             if (sanitized.len == 0) continue;
 
             saw_token = true;
-            if (!contentTypeMatchesTextPlain(sanitized, &quoted_buffer, allocator)) {
+            if (!contentTypeMatchesAllowed(sanitized, allowed_types, allow_json_suffix, &quoted_buffer, allocator)) {
                 return false;
             }
         }
     }
 
     return saw_token;
+}
+
+pub fn contentTypeAllowsDefault(values: []const []const u8, allocator: std.mem.Allocator) bool {
+    return contentTypeAllowsMediaTypes(values, &default_request_content_types, true, allocator);
+}
+
+pub fn contentTypeAllowsTextPlain(values: []const []const u8, allocator: std.mem.Allocator) bool {
+    return contentTypeAllowsMediaTypes(values, &.{"text/plain"}, false, allocator);
 }
 
 pub fn acceptCharsetAllowsUtf8(values: []const []const u8, allocator: std.mem.Allocator) bool {
@@ -433,4 +530,64 @@ pub fn acceptEncodingAllowsIdentity(values: []const []const u8, allocator: std.m
     }
 
     return true;
+}
+
+test "contentTypeAllowsDefault accepts standard web/API media types and +json suffixes" {
+    const allocator = std.testing.allocator;
+    const accepted = [_][]const u8{
+        "text/plain",
+        "text/plain; charset=utf-8",
+        "text/plain; charset=\"UTF-8\"",
+        "application/json",
+        "application/json; charset=utf-8",
+        "application/x-www-form-urlencoded",
+        "text/html",
+        "text/html; charset=utf-8",
+        "application/octet-stream",
+        "application/vnd.api+json",
+        "application/problem+json; charset=utf-8",
+    };
+    for (accepted) |ct| {
+        const vals = [_][]const u8{ct};
+        try std.testing.expect(contentTypeAllowsDefault(&vals, allocator));
+    }
+}
+
+test "contentTypeAllowsDefault rejects unsupported, malformed, duplicate, and bad-charset media types" {
+    const allocator = std.testing.allocator;
+    const rejected = [_][]const u8{
+        "",
+        "   ",
+        "application/xml",
+        "image/png",
+        "not-a-media-type",
+        "text/",
+        "/plain",
+        "text/plain/extra",
+        "application/+json",
+        "text/plain, application/json",
+        "application/json; charset=iso-8859-1",
+        "application/json; charset=utf-8; charset=iso-8859-1",
+        "application/json; charset=utf-8; charset=utf-8",
+        "application/json; badparam",
+        "application/json; foo=",
+    };
+    for (rejected) |ct| {
+        const vals = [_][]const u8{ct};
+        try std.testing.expect(!contentTypeAllowsDefault(&vals, allocator));
+    }
+    const multi_headers = [_][]const u8{ "text/plain", "application/json" };
+    try std.testing.expect(!contentTypeAllowsDefault(&multi_headers, allocator));
+}
+
+test "acceptsMediaTypes supports custom lists while acceptsTextPlain preserves RFC 9110 default" {
+    const allocator = std.testing.allocator;
+    const json_accept = [_][]const u8{"application/json"};
+    const wildcard_accept = [_][]const u8{"*/*"};
+    const allowed = [_][]const u8{ "text/plain", "application/json" };
+
+    try std.testing.expect(!acceptsTextPlain(&json_accept, allocator));
+    try std.testing.expect(acceptsTextPlain(&wildcard_accept, allocator));
+    try std.testing.expect(acceptsMediaTypes(&json_accept, &allowed, allocator));
+    try std.testing.expect(acceptsMediaTypes(&wildcard_accept, &allowed, allocator));
 }

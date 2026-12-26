@@ -1,8 +1,8 @@
 // src/zerver/bootstrap/init.zig
-/// Server initialization and route setup
+/// Server initialization and route setup.
 ///
-/// This module handles server configuration, route registration,
-/// and initialization of the application.
+/// Wires real health, info, and SQLite-backed KV demo routes using `zerver.step`
+/// and the real reactor effect dispatcher (`db_effects` / `http_effects`).
 const std = @import("std");
 const root = @import("../root.zig");
 const slog = @import("../observability/slog.zig");
@@ -11,80 +11,247 @@ const runtime_resources = @import("../runtime/resources.zig");
 const runtime_global = @import("../runtime/global.zig");
 const helpers = @import("helpers.zig");
 const effectors = @import("../runtime/reactor/effectors.zig");
+const db_effects = @import("../runtime/reactor/db_effects.zig");
+const http_effects = @import("../runtime/reactor/http_effects.zig");
 
-// Import features - DISABLED: Features have been moved to external DLLs
-// const hello = @import("../../features/hello/routes.zig");
-// const blog = @import("../../features/blog/index.zig");
-// const todos = @import("../../features/todos/index.zig");
-// const feature_registry = @import("../features/registry.zig");
+const kv_result_token: u32 = 1;
 
-// Create feature registry with automatic token assignment
-// Blog gets tokens 0-99, Todos gets tokens 100-199
-// DISABLED: Using external DLLs instead
-// const FeatureRouter = feature_registry.FeatureRegistry(.{ blog, todos });
+const json_content_type = [_]root.types.Header{
+    .{ .name = "Content-Type", .value = "application/json" },
+};
 
-// Reactor dispatcher handlers that route through the feature registry
-fn reactorDbGetHandler(_: *effectors.Context, payload: root.types.DbGet) effectors.DispatchError!root.types.EffectResult {
-    slog.info("🚀 REGISTRY DB_GET 🚀", &.{
-        slog.Attr.string("key", payload.key),
-        slog.Attr.uint("token", payload.token),
+/// Default JSON error handler for unhandled pipeline errors.
+fn defaultErrorHandler(ctx: *root.CtxBase) anyerror!root.types.Decision {
+    const err = ctx.lastError() orelse root.types.Error{
+        .kind = root.ErrorCode.InternalServerError,
+        .ctx = .{ .what = "server", .key = "internal_error" },
+    };
+
+    const body = try std.fmt.allocPrint(
+        ctx.allocator,
+        "{{\"error\":\"{s}\",\"domain\":\"{s}\",\"status\":{d}}}",
+        .{ err.ctx.key, err.ctx.what, err.kind },
+    );
+
+    return root.done(.{
+        .status = err.kind,
+        .headers = &json_content_type,
+        .body = .{ .complete = body },
     });
-    const effect = root.types.Effect{ .db_get = payload };
-    return FeatureRouter.effectHandler(&effect, 300) catch |err| {
-        slog.err("registry_handler_error", &.{
-            slog.Attr.string("error", @errorName(err)),
-        });
-        return effectors.DispatchError.UnsupportedEffect;
+}
+
+/// Fallback effect handler used when the libuv reactor is disabled.
+/// Dispatches directly to the real handlers for all 19 `Effect` variants.
+fn runtimeEffectHandler(effect: *const root.types.Effect, opts: root.types.EffectExecOptions) anyerror!root.types.EffectResult {
+    _ = opts;
+    var ctx = effectors.Context{
+        .allocator = std.heap.smp_allocator,
+        .loop = undefined,
+        .jobs = undefined,
+    };
+
+    return switch (effect.*) {
+        .db_get => |p| try db_effects.handleDbGet(&ctx, p),
+        .db_put => |p| try db_effects.handleDbPut(&ctx, p),
+        .db_del => |p| try db_effects.handleDbDel(&ctx, p),
+        .db_scan => |p| try db_effects.handleDbScan(&ctx, p),
+        .db_query => |p| try db_effects.handleDbQuery(&ctx, p),
+        .http_get => |p| try http_effects.handleHttpGet(&ctx, p),
+        .http_post => |p| try http_effects.handleHttpPost(&ctx, p),
+        .http_put => |p| try http_effects.handleHttpPut(&ctx, p),
+        .http_delete => |p| try http_effects.handleHttpDelete(&ctx, p),
+        .http_patch => |p| try http_effects.handleHttpPatch(&ctx, p),
+        .http_head => |p| try http_effects.handleHttpHead(&ctx, p),
+        .http_options => |p| try http_effects.handleHttpOptions(&ctx, p),
+        .http_trace => |p| try http_effects.handleHttpTrace(&ctx, p),
+        .file_json_read => |p| try effectors.handleFileJsonRead(&ctx, p),
+        .file_json_write => |p| try effectors.handleFileJsonWrite(&ctx, p),
+        .compute_task => |p| try effectors.handleComputeTask(&ctx, p),
+        .kv_cache_get => |p| try effectors.handleKvCacheGet(&ctx, p),
+        .kv_cache_set => |p| try effectors.handleKvCacheSet(&ctx, p),
+        .kv_cache_delete => |p| try effectors.handleKvCacheDelete(&ctx, p),
     };
 }
 
-fn reactorDbPutHandler(_: *effectors.Context, payload: root.types.DbPut) effectors.DispatchError!root.types.EffectResult {
-    slog.info("🚀 REGISTRY DB_PUT 🚀", &.{
-        slog.Attr.string("key", payload.key),
-        slog.Attr.uint("token", payload.token),
-    });
-    const effect = root.types.Effect{ .db_put = payload };
-    return FeatureRouter.effectHandler(&effect, 300) catch |err| {
-        slog.err("registry_handler_error", &.{
-            slog.Attr.string("error", @errorName(err)),
-        });
-        return effectors.DispatchError.UnsupportedEffect;
-    };
-}
-
-fn reactorDbDelHandler(_: *effectors.Context, payload: root.types.DbDel) effectors.DispatchError!root.types.EffectResult {
-    slog.info("🚀 REGISTRY DB_DEL 🚀", &.{
-        slog.Attr.string("key", payload.key),
-        slog.Attr.uint("token", payload.token),
-    });
-    const effect = root.types.Effect{ .db_del = payload };
-    return FeatureRouter.effectHandler(&effect, 300) catch |err| {
-        slog.err("registry_handler_error", &.{
-            slog.Attr.string("error", @errorName(err)),
-        });
-        return effectors.DispatchError.UnsupportedEffect;
-    };
-}
-
-// Register feature registry handlers with the reactor dispatcher
+/// Ensure the reactor dispatcher uses the real effect handlers.
 fn registerReactorHandlers(resources: *runtime_resources.RuntimeResources) void {
     if (resources.reactorEffectDispatcher()) |dispatcher| {
-        slog.info("Registering feature registry handlers", &.{});
-        dispatcher.setDbGetHandler(reactorDbGetHandler);
-        dispatcher.setDbPutHandler(reactorDbPutHandler);
-        dispatcher.setDbDelHandler(reactorDbDelHandler);
+        dispatcher.setDbGetHandler(db_effects.handleDbGet);
+        dispatcher.setDbPutHandler(db_effects.handleDbPut);
+        dispatcher.setDbDelHandler(db_effects.handleDbDel);
+        dispatcher.setDbQueryHandler(db_effects.handleDbQuery);
+        dispatcher.setDbScanHandler(db_effects.handleDbScan);
+        dispatcher.setHttpGetHandler(http_effects.handleHttpGet);
+        dispatcher.setHttpPostHandler(http_effects.handleHttpPost);
+        dispatcher.setHttpPutHandler(http_effects.handleHttpPut);
+        dispatcher.setHttpDeleteHandler(http_effects.handleHttpDelete);
+        dispatcher.setHttpPatchHandler(http_effects.handleHttpPatch);
+        dispatcher.setHttpHeadHandler(http_effects.handleHttpHead);
+        dispatcher.setHttpOptionsHandler(http_effects.handleHttpOptions);
+        dispatcher.setHttpTraceHandler(http_effects.handleHttpTrace);
+        dispatcher.setFileJsonReadHandler(effectors.handleFileJsonRead);
+        dispatcher.setFileJsonWriteHandler(effectors.handleFileJsonWrite);
+        dispatcher.setComputeTaskHandler(effectors.handleComputeTask);
+        dispatcher.setKvCacheGetHandler(effectors.handleKvCacheGet);
+        dispatcher.setKvCacheSetHandler(effectors.handleKvCacheSet);
+        dispatcher.setKvCacheDeleteHandler(effectors.handleKvCacheDelete);
     }
 }
 
-// Stub effect handler (won't be called since dispatcher handles everything)
-fn stubEffectHandler(effect: *const root.types.Effect, timeout_ms: u32) anyerror!root.types.EffectResult {
-    _ = effect;
-    _ = timeout_ms;
-    slog.warn("⚠️ STUB HANDLER CALLED - SHOULD NOT HAPPEN ⚠️", &.{});
-    return root.types.EffectResult{ .failure = .{
-        .kind = 500,
-        .ctx = .{ .what = "stub", .key = "unreachable" },
+// ============================================================================
+// Built-in pure step handlers (health, info, KV demo backed by real SQLite)
+// ============================================================================
+
+fn healthStep(_: *root.CtxBase) anyerror!root.types.Decision {
+    return root.done(.{
+        .status = root.HttpStatus.ok,
+        .headers = &json_content_type,
+        .body = .{ .complete = "{\"status\":\"ok\"}" },
+    });
+}
+
+fn infoStep(ctx: *root.CtxBase) anyerror!root.types.Decision {
+    const reactor_enabled = if (runtime_global.maybeGet()) |res| res.reactorEnabled() else false;
+    const body = try std.fmt.allocPrint(
+        ctx.allocator,
+        "{{\"framework\":\"zerver\",\"zig\":\"0.17.1\",\"reactor_enabled\":{s}}}",
+        .{if (reactor_enabled) "true" else "false"},
+    );
+    return root.done(.{
+        .status = root.HttpStatus.ok,
+        .headers = &json_content_type,
+        .body = .{ .complete = body },
+    });
+}
+
+fn kvGetStep(ctx: *root.CtxBase) anyerror!root.types.Decision {
+    const key = ctx.param("key") orelse {
+        return root.fail(root.ErrorCode.BadRequest, "kv", "missing_key");
+    };
+
+    const effects = try ctx.allocator.alloc(root.types.Effect, 1);
+    effects[0] = .{ .db_get = .{
+        .key = key,
+        .token = kv_result_token,
     } };
+
+    return .{ .need = .{
+        .effects = effects,
+        .mode = .Sequential,
+        .join = .all_required,
+        .continuation = kvGetDone,
+    } };
+}
+
+fn kvGetDone(ctx: *root.CtxBase) anyerror!root.types.Decision {
+    const key = ctx.param("key") orelse "";
+    const value = (try ctx._get(kv_result_token, []const u8)) orelse {
+        return root.fail(root.ErrorCode.NotFound, "kv", key);
+    };
+
+    const body = try std.fmt.allocPrint(
+        ctx.allocator,
+        "{{\"key\":\"{s}\",\"value\":\"{s}\"}}",
+        .{ key, value },
+    );
+    return root.done(.{
+        .status = root.HttpStatus.ok,
+        .headers = &json_content_type,
+        .body = .{ .complete = body },
+    });
+}
+
+fn kvPutStep(ctx: *root.CtxBase) anyerror!root.types.Decision {
+    const key = ctx.param("key") orelse {
+        return root.fail(root.ErrorCode.BadRequest, "kv", "missing_key");
+    };
+
+    const effects = try ctx.allocator.alloc(root.types.Effect, 1);
+    effects[0] = .{ .db_put = .{
+        .key = key,
+        .value = ctx.body,
+        .token = kv_result_token,
+    } };
+
+    return .{ .need = .{
+        .effects = effects,
+        .mode = .Sequential,
+        .join = .all_required,
+        .continuation = kvPutDone,
+    } };
+}
+
+fn kvPutDone(ctx: *root.CtxBase) anyerror!root.types.Decision {
+    const key = ctx.param("key") orelse "";
+    const body = try std.fmt.allocPrint(
+        ctx.allocator,
+        "{{\"status\":\"ok\",\"key\":\"{s}\"}}",
+        .{key},
+    );
+    return root.done(.{
+        .status = root.HttpStatus.ok,
+        .headers = &json_content_type,
+        .body = .{ .complete = body },
+    });
+}
+
+fn kvDelStep(ctx: *root.CtxBase) anyerror!root.types.Decision {
+    const key = ctx.param("key") orelse {
+        return root.fail(root.ErrorCode.BadRequest, "kv", "missing_key");
+    };
+
+    const effects = try ctx.allocator.alloc(root.types.Effect, 1);
+    effects[0] = .{ .db_del = .{
+        .key = key,
+        .token = kv_result_token,
+    } };
+
+    return .{ .need = .{
+        .effects = effects,
+        .mode = .Sequential,
+        .join = .all_required,
+        .continuation = kvDelDone,
+    } };
+}
+
+fn kvDelDone(ctx: *root.CtxBase) anyerror!root.types.Decision {
+    const key = ctx.param("key") orelse "";
+    const body = try std.fmt.allocPrint(
+        ctx.allocator,
+        "{{\"status\":\"deleted\",\"key\":\"{s}\"}}",
+        .{key},
+    );
+    return root.done(.{
+        .status = root.HttpStatus.ok,
+        .headers = &json_content_type,
+        .body = .{ .complete = body },
+    });
+}
+
+fn kvScanStep(ctx: *root.CtxBase) anyerror!root.types.Decision {
+    const prefix = ctx.queryParam("prefix") orelse "";
+
+    const effects = try ctx.allocator.alloc(root.types.Effect, 1);
+    effects[0] = .{ .db_scan = .{
+        .prefix = prefix,
+        .token = kv_result_token,
+    } };
+
+    return .{ .need = .{
+        .effects = effects,
+        .mode = .Sequential,
+        .join = .all_required,
+        .continuation = kvScanDone,
+    } };
+}
+
+fn kvScanDone(ctx: *root.CtxBase) anyerror!root.types.Decision {
+    const json_items = (try ctx._get(kv_result_token, []const u8)) orelse "[]";
+    return root.done(.{
+        .status = root.HttpStatus.ok,
+        .headers = &json_content_type,
+        .body = .{ .complete = json_items },
+    });
 }
 
 pub const Initialization = struct {
@@ -104,16 +271,15 @@ pub const Initialization = struct {
     }
 };
 
-
-/// Initialize and configure the server
+/// Initialize and configure the server.
 pub fn initializeServer(allocator: std.mem.Allocator) !Initialization {
     var app_config = try runtime_config.load(allocator, "config.json");
     const server_host = app_config.server.host;
     const server_port = app_config.server.port;
     const server_ip = try helpers.parseIpv4Host(server_host);
 
-    slog.info("Zerver MVP Server Starting", &[_]slog.Attr{
-        slog.Attr.string("version", "mvp"),
+    slog.info("Zerver Server Starting", &[_]slog.Attr{
+        slog.Attr.string("version", "0.17.1"),
         slog.Attr.string("host", server_host),
         slog.Attr.int("port", @as(i64, @intCast(server_port))),
     });
@@ -153,30 +319,17 @@ pub fn initializeServer(allocator: std.mem.Allocator) !Initialization {
     // app_config ownership transferred to runtime resources
     runtime_global.set(resources);
 
-    // Register feature registry handlers with the reactor dispatcher
+    // Register real DB & HTTP effect handlers with the reactor dispatcher
     registerReactorHandlers(resources);
 
-    // Create server config
-    // API Design Note: Error handler is currently hardwired to blog_errors.onError
-    // Ideal: Accept error handler as parameter or via config:
-    //   pub fn init(allocator: Allocator, config: InitConfig) !*Server
-    //   where InitConfig contains:
-    //     - error_handler: ?*const fn(Error) void
-    //     - effect_handler: *const fn(Effect) EffectResult
-    //     - router: Router
-    // This would allow library consumers to provide custom error handling.
-    // Current limitation: bootstrap/init.zig is specific to blog example;
-    // consumers should copy and modify this file rather than calling it directly.
-    const mut_config = root.Config{
+    var config = root.Config{
         .addr = .{
             .ip = server_ip,
             .port = server_port,
         },
-        .on_error = blog.errors.onError,
+        .on_error = defaultErrorHandler,
     };
 
-    // Create server with the blog effects handler until additional feature routing is wired
-    var config = mut_config;
     var otel_exporter: ?*root.otel.OtelExporter = null;
     const observability = resources.configPtr().observability;
     if (observability.otlp_endpoint.len != 0) {
@@ -215,12 +368,27 @@ pub fn initializeServer(allocator: std.mem.Allocator) !Initialization {
         }
     }
 
-    var srv = try root.Server.init(allocator, config, stubEffectHandler);
+    var srv = try root.Server.init(allocator, config, runtimeEffectHandler);
 
-    // Register features
-    try blog.registerRoutes(&srv); // Blog routes now working
-    try hello.registerRoutes(&srv);
-    try todos.registerRoutes(&srv);
+    // Register built-in health, info, and SQLite KV demo routes
+    try srv.addRoute(.GET, "/health", .{
+        .steps = &.{root.step("health", healthStep)},
+    });
+    try srv.addRoute(.GET, "/info", .{
+        .steps = &.{root.step("info", infoStep)},
+    });
+    try srv.addRoute(.GET, "/kv", .{
+        .steps = &.{root.step("kv_scan", kvScanStep)},
+    });
+    try srv.addRoute(.GET, "/kv/:key", .{
+        .steps = &.{root.step("kv_get", kvGetStep)},
+    });
+    try srv.addRoute(.PUT, "/kv/:key", .{
+        .steps = &.{root.step("kv_put", kvPutStep)},
+    });
+    try srv.addRoute(.DELETE, "/kv/:key", .{
+        .steps = &.{root.step("kv_del", kvDelStep)},
+    });
 
     // Print available routes
     printRoutes(&srv, allocator) catch |err| {
@@ -236,7 +404,7 @@ pub fn initializeServer(allocator: std.mem.Allocator) !Initialization {
     };
 }
 
-/// Print available routes for documentation
+/// Print available routes for documentation.
 fn printRoutes(srv: *root.Server, allocator: std.mem.Allocator) !void {
     const routes = try srv.getAllRoutes(allocator);
     defer {
@@ -258,7 +426,7 @@ fn printRoutes(srv: *root.Server, allocator: std.mem.Allocator) !void {
     }
 }
 
-/// Print demonstration information
+/// Print server startup summary information.
 pub fn printDemoInfo(app_config: *const runtime_config.AppConfig) void {
     slog.info("Server ready for HTTP requests", &[_]slog.Attr{
         slog.Attr.string("host", app_config.server.host),
@@ -266,9 +434,8 @@ pub fn printDemoInfo(app_config: *const runtime_config.AppConfig) void {
         slog.Attr.string("status", "running"),
     });
 
-    slog.info("Features demonstrated", &[_]slog.Attr{
-        slog.Attr.string("features", "slot system, middleware, routing, steps, effects, continuations, error handling, CRUD"),
+    slog.info("Built-in routes active", &[_]slog.Attr{
+        slog.Attr.string("routes", "GET /health, GET /info, GET /kv, GET /kv/:key, PUT /kv/:key, DELETE /kv/:key"),
     });
 }
 // Covered by unit test: tests/unit/bootstrap_init_test.zig
-// FORCE_RECOMPILE_1761666448

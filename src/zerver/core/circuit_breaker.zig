@@ -6,6 +6,7 @@
 const std = @import("std");
 const types = @import("types.zig");
 const slog = @import("../observability/slog.zig");
+const runtime_io = @import("../runtime/io.zig");
 
 pub const CircuitBreakerState = enum {
     Closed, // Normal operation, requests flow through
@@ -25,7 +26,7 @@ pub const CircuitBreakerStats = struct {
 pub const CircuitBreaker = struct {
     name: []const u8,
     stats: CircuitBreakerStats = .{},
-    mutex: std.Thread.Mutex = .{},
+    mutex: runtime_io.Mutex = .{},
 
     // Configuration
     failure_threshold: u32, // Failures before opening
@@ -56,7 +57,7 @@ pub const CircuitBreaker = struct {
 
     /// Check if a request should be allowed
     pub fn canExecute(self: *@This()) bool {
-        return self.canExecuteAt(std.time.milliTimestamp());
+        return self.canExecuteAt(runtime_io.nowMs());
     }
 
     pub fn canExecuteAt(self: *@This(), now: i64) bool {
@@ -72,7 +73,7 @@ pub const CircuitBreaker = struct {
 
     /// Record a successful execution
     pub fn recordSuccess(self: *@This()) void {
-        self.recordSuccessAt(std.time.milliTimestamp());
+        self.recordSuccessAt(runtime_io.nowMs());
     }
 
     pub fn recordSuccessAt(self: *@This(), now: i64) void {
@@ -100,7 +101,7 @@ pub const CircuitBreaker = struct {
 
     /// Record a failed execution
     pub fn recordFailure(self: *@This()) void {
-        self.recordFailureAt(std.time.milliTimestamp());
+        self.recordFailureAt(runtime_io.nowMs());
     }
 
     pub fn recordFailureAt(self: *@This(), now: i64) void {
@@ -131,7 +132,7 @@ pub const CircuitBreaker = struct {
 
     /// Get current state
     pub fn getState(self: *@This()) CircuitBreakerState {
-        const now = std.time.milliTimestamp();
+        const now = runtime_io.nowMs();
 
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -189,7 +190,7 @@ pub const CircuitBreaker = struct {
 pub const CircuitBreakerPool = struct {
     breakers: std.StringHashMap(*CircuitBreaker),
     allocator: std.mem.Allocator,
-    mutex: std.Thread.Mutex = .{},
+    mutex: runtime_io.Mutex = .{},
 
     pub fn init(allocator: std.mem.Allocator) @This() {
         return .{
@@ -258,7 +259,7 @@ pub const CircuitBreakerPool = struct {
 
 /// Test circuit breaker functionality
 pub fn testCircuitBreaker() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -268,12 +269,12 @@ pub fn testCircuitBreaker() !void {
     slog.info("Starting circuit breaker tests", &.{});
 
     // Test 1: Closed state allows requests
-    const now0 = std.time.milliTimestamp();
+    const now0 = runtime_io.nowMs();
     std.debug.assert(breaker.canExecuteAt(now0));
     slog.info("Circuit breaker test: closed state allows requests", &.{});
 
     // Test 2: Failures accumulate
-    const now1 = std.time.milliTimestamp();
+    const now1 = runtime_io.nowMs();
     breaker.recordFailureAt(now1);
     breaker.recordFailureAt(now1);
     std.debug.assert(breaker.getState() == .Closed); // Still closed, threshold is 3
@@ -282,12 +283,12 @@ pub fn testCircuitBreaker() !void {
     slog.info("Circuit breaker test: circuit opens after failure threshold", &.{});
 
     // Test 3: Open state blocks requests
-    std.debug.assert(!breaker.canExecuteAt(std.time.milliTimestamp()));
+    std.debug.assert(!breaker.canExecuteAt(runtime_io.nowMs()));
     slog.info("Circuit breaker test: open state blocks requests", &.{});
 
     // Test 4: Half-open after timeout
-    std.time.sleep(1100 * std.time.ns_per_ms); // Wait for timeout
-    const after_timeout = std.time.milliTimestamp();
+    runtime_io.sleepNs(1100 * std.time.ns_per_ms); // Wait for timeout
+    const after_timeout = runtime_io.nowMs();
     std.debug.assert(breaker.canExecuteAt(after_timeout)); // Can attempt
     std.debug.assert(breaker.getState() == .HalfOpen);
     slog.info("Circuit breaker test: transitions to half-open after timeout", &.{});
@@ -300,15 +301,15 @@ pub fn testCircuitBreaker() !void {
 
     // Test 6: Failure in half-open reopens immediately
     // Re-open the circuit
-    const reopen_now = std.time.milliTimestamp();
+    const reopen_now = runtime_io.nowMs();
     breaker.recordFailureAt(reopen_now);
     breaker.recordFailureAt(reopen_now);
     breaker.recordFailureAt(reopen_now);
     std.debug.assert(breaker.getState() == .Open);
 
-    std.time.sleep(1100 * std.time.ns_per_ms);
+    runtime_io.sleepNs(1100 * std.time.ns_per_ms);
     std.debug.assert(breaker.getState() == .HalfOpen);
-    breaker.recordFailureAt(std.time.milliTimestamp()); // Fail in half-open
+    breaker.recordFailureAt(runtime_io.nowMs()); // Fail in half-open
     std.debug.assert(breaker.getState() == .Open); // Immediately reopens
     slog.info("Circuit breaker test: failure in half-open immediately reopens", &.{});
 
@@ -317,7 +318,7 @@ pub fn testCircuitBreaker() !void {
 
 /// Test circuit breaker pool
 pub fn testCircuitBreakerPool() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -330,7 +331,7 @@ pub fn testCircuitBreakerPool() !void {
     var db_breaker = try pool.get("database", 5, 3, 2000);
     var http_breaker = try pool.get("stripe", 3, 2, 1000);
 
-    const pool_now = std.time.milliTimestamp();
+    const pool_now = runtime_io.nowMs();
     std.debug.assert(db_breaker.canExecuteAt(pool_now));
     std.debug.assert(http_breaker.canExecuteAt(pool_now));
 
@@ -340,10 +341,10 @@ pub fn testCircuitBreakerPool() !void {
     http_breaker.recordFailureAt(pool_now);
 
     std.debug.assert(http_breaker.getState() == .Open);
-    std.debug.assert(!http_breaker.canExecuteAt(std.time.milliTimestamp()));
+    std.debug.assert(!http_breaker.canExecuteAt(runtime_io.nowMs()));
 
     // DB service should still be working
-    std.debug.assert(db_breaker.canExecuteAt(std.time.milliTimestamp()));
+    std.debug.assert(db_breaker.canExecuteAt(runtime_io.nowMs()));
 
     slog.info("Circuit breaker pool test: manages multiple independent breakers", &.{});
     slog.info("Circuit breaker pool tests completed successfully", &.{});

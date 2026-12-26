@@ -1,114 +1,105 @@
 // src/zupervisor/slot_effect_executor.zig
-/// Complete executor for slot-effect pipelines
-/// Handles pipeline execution, effect processing, and response building
+/// Pipeline executor for Zupervisor operating directly on canonical `zerver` types
+/// (`Executor`, `CtxBase`, `Step`, `Response`, `Decision`, `Error`).
 
 const std = @import("std");
 const zerver = @import("zerver");
-const slog = zerver.slog;
-const slot_effect = @import("slot_effect.zig");
 const slot_effect_dll = @import("slot_effect_dll.zig");
 
-/// Pipeline executor that manages complete request lifecycle
+threadlocal var g_active_bridge: ?*slot_effect_dll.SlotEffectBridge = null;
+
+fn bridgeEffectHandler(
+    effect: *const zerver.Effect,
+    opts: zerver.EffectExecOptions,
+) anyerror!zerver.EffectResult {
+    _ = opts;
+    const bridge = g_active_bridge orelse return .{ .failure = .{
+        .kind = zerver.ErrorCode.InternalServerError,
+        .ctx = .{ .what = "zupervisor", .key = "bridge_not_initialized" },
+    } };
+    return try bridge.effect_executor.executeForZerver(effect);
+}
+
+/// Pipeline executor delegating execution and effect dispatch to canonical `zerver.Executor`.
 pub const PipelineExecutor = struct {
     allocator: std.mem.Allocator,
     bridge: *slot_effect_dll.SlotEffectBridge,
-    max_iterations: u32,
-
-    const DEFAULT_MAX_ITERATIONS = 100;
 
     pub fn init(allocator: std.mem.Allocator, bridge: *slot_effect_dll.SlotEffectBridge) PipelineExecutor {
         return .{
             .allocator = allocator,
             .bridge = bridge,
-            .max_iterations = DEFAULT_MAX_ITERATIONS,
         };
     }
 
-    /// Execute a pipeline with the given steps
+    /// Execute a pipeline of canonical `zerver.Step`s against a `zerver.CtxBase`.
     pub fn execute(
         self: *PipelineExecutor,
-        ctx: *slot_effect.CtxBase,
-        steps: []const slot_effect.StepFn,
-    ) !slot_effect.Response {
-        var interpreter = slot_effect.Interpreter.init(steps);
+        ctx: *zerver.CtxBase,
+        steps: []const zerver.Step,
+    ) !zerver.Response {
+        const prev_bridge = g_active_bridge;
+        g_active_bridge = self.bridge;
+        defer g_active_bridge = prev_bridge;
 
-        // Execute pipeline until we get a Done or Error
-        var iterations: u32 = 0;
-        while (iterations < self.max_iterations) : (iterations += 1) {
-            const decision = try interpreter.evalUntilNeedOrDone(ctx);
+        var exec = zerver.Executor.init(ctx.allocator, bridgeEffectHandler);
 
+        for (steps) |s| {
+            const decision = try exec.executeStep(ctx, s.call);
             switch (decision) {
-                .Done => |response| {
-                    return response;
-                },
-
-                .Fail => |err| {
-
-                    // Build error response
-                    return self.buildErrorResponse(err);
-                },
-
-                .need => |effect| {
-                    // Execute the effect
-                    try self.bridge.executeEffect(ctx, effect);
-
-                    // Resume pipeline execution
-                    const resume_decision = try interpreter.resumeExecution(ctx);
-                    if (resume_decision == .Done) {
-                        return resume_decision.Done;
-                    } else if (resume_decision == .Fail) {
-                        return self.buildErrorResponse(resume_decision.Fail);
-                    }
-                },
-
-                .Continue => {
-                    // Should not happen - evalUntilNeedOrDone stops at need/Done/Fail
-                    return error.UnexpectedContinue;
-                },
+                .Continue => continue,
+                .Done => |response| return response,
+                .Fail => |err| return try self.buildErrorResponse(ctx, err),
+                .need => return try self.buildErrorResponse(ctx, .{
+                    .kind = zerver.ErrorCode.InternalServerError,
+                    .ctx = .{ .what = "pipeline", .key = "unresolved_need" },
+                }),
             }
         }
 
-        // Too many iterations - likely infinite loop
-
-        return self.buildErrorResponse(.{
-            .message = "Pipeline execution timeout",
-            .code = 500,
+        return try self.buildErrorResponse(ctx, .{
+            .kind = zerver.ErrorCode.InternalServerError,
+            .ctx = .{ .what = "pipeline", .key = "no_response" },
         });
     }
 
-    fn buildErrorResponse(self: *PipelineExecutor, err: slot_effect.Error) !slot_effect.Response {
-        // Build JSON error response
+    fn buildErrorResponse(
+        self: *PipelineExecutor,
+        ctx: *zerver.CtxBase,
+        err: zerver.Error,
+    ) !zerver.Response {
+        _ = self;
+        const arena = ctx.allocator;
         const error_json = try std.fmt.allocPrint(
-            self.allocator,
-            "{{\"error\":\"{s}\",\"code\":{d}}}",
-            .{ err.message, err.code },
+            arena,
+            "{{\"error\":\"{s}\",\"key\":\"{s}\",\"code\":{d}}}",
+            .{ err.ctx.what, err.ctx.key, err.kind },
         );
-
-        var response = slot_effect.Response{
-            .status = @intCast(err.code),
-            .headers = slot_effect.Response.Headers.init(self.allocator),
-            .body = slot_effect.Body{ .json = error_json },
-        };
-
-        // Add content-type header
-        try response.headers.append(.{
-            .name = "Content-Type",
-            .value = "application/json",
+        const headers = try arena.dupe(zerver.Header, &.{
+            .{ .name = "Content-Type", .value = "application/json" },
         });
-
-        return response;
+        return .{
+            .status = err.kind,
+            .headers = headers,
+            .body = .{ .complete = error_json },
+        };
     }
 };
 
-/// Request context builder for DLL handlers
+/// Request context builder creating arena-backed canonical `zerver.CtxBase` instances.
 pub const RequestContextBuilder = struct {
     allocator: std.mem.Allocator,
+
+    pub const Header = struct {
+        name: []const u8,
+        value: []const u8,
+    };
 
     pub fn init(allocator: std.mem.Allocator) RequestContextBuilder {
         return .{ .allocator = allocator };
     }
 
-    /// Build a slot context from HTTP request data
+    /// Build a canonical `zerver.CtxBase` from HTTP request fields.
     pub fn buildFromHttp(
         self: *RequestContextBuilder,
         request_id: []const u8,
@@ -116,41 +107,31 @@ pub const RequestContextBuilder = struct {
         path: []const u8,
         headers: []const Header,
         body: []const u8,
-    ) !*slot_effect.CtxBase {
-        const ctx = try self.allocator.create(slot_effect.CtxBase);
-        errdefer self.allocator.destroy(ctx);
+    ) !*zerver.CtxBase {
+        const ctx = try slot_effect_dll.createManagedContext(self.allocator, request_id);
+        errdefer slot_effect_dll.destroyManagedContext(ctx);
 
-        ctx.* = try slot_effect.CtxBase.init(self.allocator, request_id);
+        const arena = ctx.allocator;
+        ctx.method_str = try arena.dupe(u8, method);
+        ctx.path_str = try arena.dupe(u8, path);
+        ctx.body = try arena.dupe(u8, body);
 
-        // Store request data in a request info structure
-        const request_info = try self.allocator.create(RequestInfo);
-        request_info.* = .{
-            .method = try self.allocator.dupe(u8, method),
-            .path = try self.allocator.dupe(u8, path),
-            .headers = try self.allocator.dupe(Header, headers),
-            .body = try self.allocator.dupe(u8, body),
-        };
-
-        // Store in a well-known slot (we could define a standard slot enum for this)
-        try ctx.slots.put("__request_info", @ptrCast(request_info));
+        for (headers) |h| {
+            const name_lower = try std.ascii.allocLowerString(arena, h.name);
+            const value_copy = try arena.dupe(u8, h.value);
+            try ctx.headers.put(name_lower, value_copy);
+        }
 
         return ctx;
     }
 
-    pub const Header = struct {
-        name: []const u8,
-        value: []const u8,
-    };
-
-    const RequestInfo = struct {
-        method: []const u8,
-        path: []const u8,
-        headers: []const Header,
-        body: []const u8,
-    };
+    pub fn destroy(self: *RequestContextBuilder, ctx: *zerver.CtxBase) void {
+        _ = self;
+        slot_effect_dll.destroyManagedContext(ctx);
+    }
 };
 
-/// Response serializer for sending back to HTTP layer
+/// Response serializer converting canonical `zerver.Response` into owned HTTP bytes.
 pub const ResponseSerializer = struct {
     allocator: std.mem.Allocator,
 
@@ -158,53 +139,6 @@ pub const ResponseSerializer = struct {
         name: []const u8,
         value: []const u8,
     };
-
-    pub fn init(allocator: std.mem.Allocator) ResponseSerializer {
-        return .{ .allocator = allocator };
-    }
-
-    /// Serialize response to HTTP format
-    pub fn serialize(
-        self: *ResponseSerializer,
-        response: slot_effect.Response,
-    ) !SerializedResponse {
-        var headers = std.ArrayList(ResponseHeader){};
-        errdefer headers.deinit(self.allocator);
-
-        // Add response headers
-        for (response.headers_inline[0..response.headers_count]) |maybe_header| {
-            if (maybe_header) |header| {
-                try headers.append(self.allocator, .{
-                    .name = try self.allocator.dupe(u8, header.name),
-                    .value = try self.allocator.dupe(u8, header.value),
-                });
-            }
-        }
-
-        // Add extra headers if any
-        if (response.headers_extra) |extra| {
-            for (extra.items) |header| {
-                try headers.append(self.allocator, .{
-                    .name = try self.allocator.dupe(u8, header.name),
-                    .value = try self.allocator.dupe(u8, header.value),
-                });
-            }
-        }
-
-        // Get body content
-        const body_content = switch (response.body) {
-            .complete => |complete| complete,
-            .streaming => "",
-        };
-
-        const body_copy = try self.allocator.dupe(u8, body_content);
-
-        return .{
-            .status = response.status,
-            .headers = try headers.toOwnedSlice(self.allocator),
-            .body = body_copy,
-        };
-    }
 
     pub const SerializedResponse = struct {
         status: u16,
@@ -220,6 +154,46 @@ pub const ResponseSerializer = struct {
             allocator.free(self.body);
         }
     };
+
+    pub fn init(allocator: std.mem.Allocator) ResponseSerializer {
+        return .{ .allocator = allocator };
+    }
+
+    /// Serialize canonical `zerver.Response` to owned HTTP data.
+    pub fn serialize(
+        self: *ResponseSerializer,
+        response: zerver.Response,
+    ) !SerializedResponse {
+        var headers = try self.allocator.alloc(ResponseHeader, response.headers.len);
+        var built: usize = 0;
+        errdefer {
+            for (headers[0..built]) |h| {
+                self.allocator.free(h.name);
+                self.allocator.free(h.value);
+            }
+            self.allocator.free(headers);
+        }
+
+        for (response.headers, 0..) |h, i| {
+            const name = try self.allocator.dupe(u8, h.name);
+            errdefer self.allocator.free(name);
+            const value = try self.allocator.dupe(u8, h.value);
+            headers[i] = .{ .name = name, .value = value };
+            built += 1;
+        }
+
+        const body_content = switch (response.body) {
+            .complete => |complete| complete,
+            .streaming => "",
+        };
+        const body_copy = try self.allocator.dupe(u8, body_content);
+
+        return .{
+            .status = response.status,
+            .headers = headers,
+            .body = body_copy,
+        };
+    }
 };
 
 // ============================================================================
@@ -229,7 +203,7 @@ pub const ResponseSerializer = struct {
 test "PipelineExecutor - simple pipeline" {
     const testing = std.testing;
 
-    var bridge = try slot_effect_dll.SlotEffectBridge.init(testing.allocator);
+    var bridge = try slot_effect_dll.SlotEffectBridge.init(testing.allocator, ":memory:");
     defer bridge.deinit();
 
     var executor = PipelineExecutor.init(testing.allocator, &bridge);
@@ -237,30 +211,28 @@ test "PipelineExecutor - simple pipeline" {
     const ctx = try bridge.createContext("test-exec-001");
     defer bridge.destroyContext(ctx);
 
-    // Simple step that returns Done
     const TestStep = struct {
-        fn step(step_ctx: *slot_effect.CtxBase) !slot_effect.Decision {
-            _ = step_ctx;
-            const response = slot_effect.Response{
+        fn run(_: *zerver.CtxBase) !zerver.Decision {
+            return zerver.done(.{
                 .status = 200,
-                .headers = slot_effect.Response.Headers.init(testing.allocator),
-                .body = slot_effect.Body{ .text = "Success" },
-            };
-            return slot_effect.done(response);
+                .body = .{ .complete = "Success" },
+            });
         }
     };
 
-    const steps = [_]slot_effect.StepFn{TestStep.step};
+    const steps = [_]zerver.Step{
+        zerver.step("done", TestStep.run),
+    };
 
     const response = try executor.execute(ctx, &steps);
-    try testing.expect(response.status == 200);
-    try testing.expectEqualStrings("Success", response.body.text);
+    try testing.expectEqual(@as(u16, 200), response.status);
+    try testing.expectEqualStrings("Success", response.body.complete);
 }
 
 test "PipelineExecutor - error handling" {
     const testing = std.testing;
 
-    var bridge = try slot_effect_dll.SlotEffectBridge.init(testing.allocator);
+    var bridge = try slot_effect_dll.SlotEffectBridge.init(testing.allocator, ":memory:");
     defer bridge.deinit();
 
     var executor = PipelineExecutor.init(testing.allocator, &bridge);
@@ -268,19 +240,19 @@ test "PipelineExecutor - error handling" {
     const ctx = try bridge.createContext("test-error-001");
     defer bridge.destroyContext(ctx);
 
-    // Step that returns error
     const ErrorStep = struct {
-        fn step(step_ctx: *slot_effect.CtxBase) !slot_effect.Decision {
-            _ = step_ctx;
-            return slot_effect.fail("Test error", 400);
+        fn run(_: *zerver.CtxBase) !zerver.Decision {
+            return zerver.fail(zerver.ErrorCode.BadRequest, "test", "Test error");
         }
     };
 
-    const steps = [_]slot_effect.StepFn{ErrorStep.step};
+    const steps = [_]zerver.Step{
+        zerver.step("error", ErrorStep.run),
+    };
 
     const response = try executor.execute(ctx, &steps);
-    try testing.expect(response.status == 400);
-    try testing.expect(std.mem.indexOf(u8, response.body.json, "Test error") != null);
+    try testing.expectEqual(@as(u16, 400), response.status);
+    try testing.expect(std.mem.indexOf(u8, response.body.complete, "Test error") != null);
 }
 
 test "RequestContextBuilder - from HTTP" {
@@ -300,16 +272,13 @@ test "RequestContextBuilder - from HTTP" {
         &headers,
         "{\"test\":true}",
     );
-    defer {
-        ctx.deinit();
-        testing.allocator.destroy(ctx);
-    }
+    defer builder.destroy(ctx);
 
-    try testing.expectEqualStrings("req-123", ctx.request_id);
-
-    // Verify request info was stored
-    const request_info_ptr = ctx.slots.get("__request_info");
-    try testing.expect(request_info_ptr != null);
+    try testing.expectEqualStrings("req-123", ctx.requestId());
+    try testing.expectEqualStrings("POST", ctx.method());
+    try testing.expectEqualStrings("/api/test", ctx.path());
+    try testing.expectEqualStrings("application/json", ctx.header("Content-Type").?);
+    try testing.expectEqualStrings("Bearer token123", ctx.header("Authorization").?);
 }
 
 test "ResponseSerializer - serialize response" {
@@ -317,22 +286,17 @@ test "ResponseSerializer - serialize response" {
 
     var serializer = ResponseSerializer.init(testing.allocator);
 
-    var response = slot_effect.Response{
+    const response = zerver.Response{
         .status = 201,
-        .headers = slot_effect.Response.Headers.init(testing.allocator),
-        .body = slot_effect.Body{ .json = "{\"id\":42}" },
+        .headers = &.{.{ .name = "Content-Type", .value = "application/json" }},
+        .body = .{ .complete = "{\"id\":42}" },
     };
-
-    try response.headers.append(.{
-        .name = "Content-Type",
-        .value = "application/json",
-    });
 
     var serialized = try serializer.serialize(response);
     defer serialized.deinit(testing.allocator);
 
-    try testing.expect(serialized.status == 201);
-    try testing.expect(serialized.headers.len == 1);
+    try testing.expectEqual(@as(u16, 201), serialized.status);
+    try testing.expectEqual(@as(usize, 1), serialized.headers.len);
     try testing.expectEqualStrings("Content-Type", serialized.headers[0].name);
     try testing.expectEqualStrings("{\"id\":42}", serialized.body);
 }

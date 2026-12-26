@@ -6,6 +6,7 @@ const job_system = @import("job_system.zig");
 const effectors = @import("effectors.zig");
 const libuv = @import("libuv.zig");
 const scheduler_mod = @import("../scheduler.zig");
+const runtime_io = @import("../io.zig");
 
 const AtomicOrder = std.builtin.AtomicOrder;
 
@@ -79,7 +80,6 @@ pub const ReactorResources = struct {
         if (!self.enabled) return;
         if (self.loop_initialized) {
             self.loop_should_run.store(false, AtomicOrder.seq_cst);
-            self.loop.stop();
             if (self.wake_initialized) {
                 self.triggerWake();
             }
@@ -87,12 +87,12 @@ pub const ReactorResources = struct {
                 thread.join();
                 self.loop_thread = null;
             } else {
-                while (self.loop.run(.nowait)) {}
-            }
-            if (self.wake_initialized) {
-                self.wake_handle.close();
-                self.wake_initialized = false;
-                while (self.loop.run(.nowait)) {}
+                if (self.wake_initialized) {
+                    self.wake_handle.close();
+                    self.wake_initialized = false;
+                }
+                var drain: usize = 0;
+                while (drain < 64 and self.loop.run(.nowait)) : (drain += 1) {}
             }
         } else {
             self.loop_should_run.store(false, AtomicOrder.seq_cst);
@@ -159,7 +159,6 @@ pub const ReactorResources = struct {
             .loop = &self.loop,
             .jobs = &self.effector_jobs,
             .compute_jobs = compute_jobs,
-            .accelerator_jobs = null,
             .kv_cache = null,
             .task_system = if (self.has_scheduler) self.scheduler.taskSystem() else null,
         };
@@ -183,15 +182,23 @@ fn loopThreadMain(self: *ReactorResources) void {
     while (self.loop_should_run.load(AtomicOrder.seq_cst)) {
         const active = self.loop.run(.once);
         if (!active) {
-            std.Thread.sleep(1 * std.time.ns_per_ms);
+            runtime_io.sleepMs(1);
         }
     }
 
-    while (self.loop.run(.nowait)) {}
+    if (self.wake_initialized) {
+        self.wake_handle.close();
+        self.wake_initialized = false;
+    }
+
+    var drain: usize = 0;
+    while (drain < 64 and self.loop.run(.nowait)) : (drain += 1) {}
 }
 
 fn wakeCallback(async_handle: *libuv.Async) void {
     const raw = async_handle.getUserData() orelse return;
     const resources: *ReactorResources = @ptrCast(@alignCast(raw));
-    _ = resources;
+    if (!resources.loop_should_run.load(AtomicOrder.seq_cst)) {
+        resources.loop.stop();
+    }
 }

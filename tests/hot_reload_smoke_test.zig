@@ -1,43 +1,58 @@
 // tests/hot_reload_smoke_test.zig
-/// Smoke tests for hot reload infrastructure
-/// Validates that all components are properly set up
+/// Smoke tests for hot reload infrastructure (Zig 0.17.1)
+/// Validates that all components initialize and integrate cleanly via `zerver`.
 
 const std = @import("std");
 const testing = std.testing;
+const zerver = @import("zerver");
 
-// Import hot reload components
-const FileWatcher = @import("../src/zerver/plugins/file_watcher.zig").FileWatcher;
-const DLLLoader = @import("../src/zerver/plugins/dll_loader.zig").DLLLoader;
-const DLLVersionManager = @import("../src/zerver/plugins/dll_version.zig").DLLVersionManager;
-const AtomicRouter = @import("../src/zerver/plugins/atomic_router.zig").AtomicRouter;
-const RouterLifecycle = @import("../src/zerver/plugins/atomic_router.zig").RouterLifecycle;
+const FileWatcher = zerver.file_watcher.FileWatcher;
+const DLL = zerver.dll_loader.DLL;
+const VersionManager = zerver.dll_version.VersionManager;
+const AtomicRouter = zerver.AtomicRouter;
+const RouterLifecycle = zerver.RouterLifecycle;
+const Router = zerver.Router;
+const runtime_io = zerver.runtime_io;
+const types = zerver.types;
 
 test "FileWatcher - basic initialization" {
-    var watcher = try FileWatcher.init(testing.allocator);
+    const io = runtime_io.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(tmp_path);
+
+    var watcher = try FileWatcher.init(testing.allocator, tmp_path);
     defer watcher.deinit();
 
-    // FileWatcher should initialize successfully
-    try testing.expect(true);
+    const changed = try watcher.poll();
+    try testing.expect(changed == null);
 }
 
-test "DLLLoader - basic initialization" {
-    var loader = try DLLLoader.init(testing.allocator);
-    defer loader.deinit();
+test "DLL - error handling for missing library" {
+    const missing_path = switch (@import("builtin").os.tag) {
+        .windows => "C:\\nonexistent\\zerver_missing_plugin.dll",
+        else => "/nonexistent/zerver_missing_plugin.so",
+    };
 
-    // DLL loader should track loaded libraries
-    try testing.expectEqual(@as(usize, 0), loader.loaded_libs.count());
+    try testing.expectError(error.DLLLoadFailed, DLL.load(testing.allocator, missing_path));
 }
 
-test "DLLVersionManager - initialization and lifecycle" {
-    var loader = try DLLLoader.init(testing.allocator);
-    defer loader.deinit();
-
-    var manager = try DLLVersionManager.init(testing.allocator, &loader);
+test "VersionManager - initialization and lifecycle" {
+    var manager = VersionManager.init(testing.allocator);
     defer manager.deinit();
 
-    // Should start with no active versions
-    try testing.expect(manager.active_version == null);
-    try testing.expect(manager.draining_version == null);
+    // Should start with no active or draining versions
+    try testing.expect(manager.active == null);
+    try testing.expect(manager.draining == null);
+
+    const status = manager.getStatus();
+    try testing.expect(status.active_version == null);
+    try testing.expect(status.draining_version == null);
+    try testing.expectEqual(@as(u32, 0), status.active_in_flight);
+    try testing.expectEqual(@as(u32, 0), status.draining_in_flight);
 }
 
 test "AtomicRouter - initialization and basic operations" {
@@ -57,12 +72,18 @@ test "RouterLifecycle - reload flow" {
 
     // Should not be in reload state initially
     try testing.expect(!lifecycle.isReloadInProgress());
+
+    const new_router = try testing.allocator.create(Router);
+    new_router.* = try Router.init(testing.allocator);
+
+    try lifecycle.beginReload(new_router);
+    try testing.expect(lifecycle.isReloadInProgress());
+
+    lifecycle.completeReload();
+    try testing.expect(!lifecycle.isReloadInProgress());
 }
 
 test "AtomicRouter - route addition and matching" {
-    const types = @import("../src/zerver/core/types.zig");
-    const Router = @import("../src/zerver/routes/router.zig").Router;
-
     var atomic = try AtomicRouter.init(testing.allocator);
     defer atomic.deinit();
 
@@ -81,9 +102,6 @@ test "AtomicRouter - route addition and matching" {
 }
 
 test "AtomicRouter - atomic swap operation" {
-    const types = @import("../src/zerver/core/types.zig");
-    const Router = @import("../src/zerver/routes/router.zig").Router;
-
     var atomic = try AtomicRouter.init(testing.allocator);
     defer atomic.deinit();
 
@@ -94,7 +112,10 @@ test "AtomicRouter - atomic swap operation" {
 
     // Create new router with different route
     var new_router = try testing.allocator.create(Router);
+    errdefer testing.allocator.destroy(new_router);
     new_router.* = try Router.init(testing.allocator);
+    errdefer new_router.deinit();
+
     const spec2 = types.RouteSpec{ .steps = &.{} };
     try new_router.addRoute(.GET, "/new", spec2);
 
@@ -108,7 +129,7 @@ test "AtomicRouter - atomic swap operation" {
     // New router should be active
     try testing.expectEqual(@as(usize, 1), atomic.getRouteCount());
 
-    // Verify new route is matched
+    // Verify new route is matched and old route is gone
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 
@@ -119,27 +140,17 @@ test "AtomicRouter - atomic swap operation" {
     try testing.expect(match_old == null);
 }
 
-test "DLLVersionManager - version lifecycle" {
-    var loader = try DLLLoader.init(testing.allocator);
-    defer loader.deinit();
-
-    var manager = try DLLVersionManager.init(testing.allocator, &loader);
-    defer manager.deinit();
-
-    // Test version state transitions
-    try testing.expect(manager.active_version == null);
-    try testing.expect(manager.draining_version == null);
-
-    // Note: Actual DLL loading would require a real .so file
-    // This test validates the state management structure
-}
-
 test "Multi-process architecture - component integration" {
-    // Validate that all components can coexist
-    var loader = try DLLLoader.init(testing.allocator);
-    defer loader.deinit();
+    const io = runtime_io.io();
 
-    var manager = try DLLVersionManager.init(testing.allocator, &loader);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(tmp_path);
+
+    // Validate that all components can coexist cleanly with zero leaks
+    var manager = VersionManager.init(testing.allocator);
     defer manager.deinit();
 
     var atomic = try AtomicRouter.init(testing.allocator);
@@ -148,9 +159,10 @@ test "Multi-process architecture - component integration" {
     var lifecycle = RouterLifecycle.init(testing.allocator, &atomic);
     defer lifecycle.deinit();
 
-    var watcher = try FileWatcher.init(testing.allocator);
+    var watcher = try FileWatcher.init(testing.allocator, tmp_path);
     defer watcher.deinit();
 
-    // All components initialized successfully
-    try testing.expect(true);
+    try testing.expectEqual(@as(usize, 0), atomic.getRouteCount());
+    try testing.expect(!lifecycle.isReloadInProgress());
+    try testing.expect(manager.active == null);
 }

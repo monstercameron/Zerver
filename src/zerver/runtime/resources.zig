@@ -7,6 +7,7 @@ const job_system = @import("reactor/job_system.zig");
 const effectors = @import("reactor/effectors.zig");
 const libuv = @import("reactor/libuv.zig");
 const reactor_resources = @import("reactor/resources.zig");
+const runtime_io = @import("io.zig");
 
 const sqlite_driver = &sql.dialects.sqlite.driver.driver;
 
@@ -15,9 +16,8 @@ pub const RuntimeResources = struct {
     config: config_mod.AppConfig,
     registry: sql.db.Registry,
     connections: std.ArrayList(*sql.db.Connection),
-    pool_mutex: std.Thread.Mutex = .{},
-    pool_cond: std.Thread.Condition = .{},
-    thread_pool: std.Thread.Pool,
+    pool_mutex: runtime_io.Mutex = .{},
+    pool_cond: runtime_io.Condition = .{},
     shutting_down: bool = false,
     reactor: reactor_resources.ReactorResources = .{},
 
@@ -48,14 +48,6 @@ pub const RuntimeResources = struct {
             try self.connections.append(allocator, conn_ptr);
         }
 
-        try std.Thread.Pool.init(&self.thread_pool, .{
-            .allocator = allocator,
-            .n_jobs = config.thread_pool.worker_count,
-            .track_ids = false,
-            .stack_size = 0,
-        });
-        errdefer self.thread_pool.deinit();
-
         self.reactor = .{};
         errdefer self.reactor.deinit();
         try self.reactor.init(allocator, config.reactor);
@@ -81,7 +73,6 @@ pub const RuntimeResources = struct {
 
         self.reactor.deinit();
 
-        self.thread_pool.deinit();
         self.registry.deinit();
         self.config.deinit(self.allocator);
     }

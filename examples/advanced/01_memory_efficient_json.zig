@@ -31,15 +31,15 @@ pub const StreamingJsonWriter = struct {
     }
 
     pub fn deinit(self: *@This()) void {
-        self.buffer.deinit();
+        self.buffer.deinit(self.allocator);
     }
 
     /// Start a JSON object
     pub fn objectStart(self: *@This()) !void {
         if (self.needs_comma) {
-            try self.buffer.append(',');
+            try self.buffer.append(self.allocator, ',');
         }
-        try self.buffer.append('{');
+        try self.buffer.append(self.allocator, '{');
         self.depth += 1;
         self.needs_comma = false;
     }
@@ -47,16 +47,16 @@ pub const StreamingJsonWriter = struct {
     /// End a JSON object
     pub fn objectEnd(self: *@This()) !void {
         self.depth -= 1;
-        try self.buffer.append('}');
+        try self.buffer.append(self.allocator, '}');
         self.needs_comma = true;
     }
 
     /// Start a JSON array
     pub fn arrayStart(self: *@This()) !void {
         if (self.needs_comma) {
-            try self.buffer.append(',');
+            try self.buffer.append(self.allocator, ',');
         }
-        try self.buffer.append('[');
+        try self.buffer.append(self.allocator, '[');
         self.depth += 1;
         self.needs_comma = false;
     }
@@ -64,52 +64,52 @@ pub const StreamingJsonWriter = struct {
     /// End a JSON array
     pub fn arrayEnd(self: *@This()) !void {
         self.depth -= 1;
-        try self.buffer.append(']');
+        try self.buffer.append(self.allocator, ']');
         self.needs_comma = true;
     }
 
     /// Write a key-value pair
     pub fn keyValue(self: *@This(), key: []const u8, value: []const u8) !void {
         if (self.needs_comma) {
-            try self.buffer.append(',');
+            try self.buffer.append(self.allocator, ',');
         }
-        try self.buffer.writer().print("\"{s}\":{s}", .{ key, value });
+        try self.buffer.print(self.allocator, "\"{s}\":{s}", .{ key, value });
         self.needs_comma = true;
     }
 
     /// Write a string value
     pub fn stringValue(self: *@This(), value: []const u8) !void {
         if (self.needs_comma) {
-            try self.buffer.append(',');
+            try self.buffer.append(self.allocator, ',');
         }
-        try self.buffer.writer().print("\"{s}\"", .{value});
+        try self.buffer.print(self.allocator, "\"{s}\"", .{value});
         self.needs_comma = true;
     }
 
     /// Write a number value
     pub fn numberValue(self: *@This(), value: i64) !void {
         if (self.needs_comma) {
-            try self.buffer.append(',');
+            try self.buffer.append(self.allocator, ',');
         }
-        try self.buffer.writer().print("{}", .{value});
+        try self.buffer.print(self.allocator, "{}", .{value});
         self.needs_comma = true;
     }
 
     /// Write a boolean value
     pub fn boolValue(self: *@This(), value: bool) !void {
         if (self.needs_comma) {
-            try self.buffer.append(',');
+            try self.buffer.append(self.allocator, ',');
         }
-        try self.buffer.writeAll(if (value) "true" else "false");
+        try self.buffer.appendSlice(self.allocator, if (value) "true" else "false");
         self.needs_comma = true;
     }
 
     /// Write a null value
     pub fn nullValue(self: *@This()) !void {
         if (self.needs_comma) {
-            try self.buffer.append(',');
+            try self.buffer.append(self.allocator, ',');
         }
-        try self.buffer.writeAll("null");
+        try self.buffer.appendSlice(self.allocator, "null");
         self.needs_comma = true;
     }
 
@@ -124,7 +124,7 @@ pub const StreamingJsonWriter = struct {
 // ============================================================================
 
 pub fn example_stream_users() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -168,7 +168,7 @@ pub const LargeDataset = struct {
 };
 
 pub fn example_stream_large_dataset() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -185,13 +185,13 @@ pub fn example_stream_large_dataset() !void {
     try writer.objectStart();
     try writer.keyValue("count", "3");
 
-    try writer.buffer.writer().print(",\"items\":", .{});
+    try writer.buffer.print(allocator, ",\"items\":", .{});
     try writer.arrayStart();
 
     for (items, 0..) |item, idx| {
         try writer.objectStart();
-        try writer.buffer.writer().print("\"id\":{}", .{item.id});
-        try writer.buffer.writer().print(",\"value\":\"{s}\"", .{item.value});
+        try writer.buffer.print(allocator, "\"id\":{}", .{item.id});
+        try writer.buffer.print(allocator, ",\"value\":\"{s}\"", .{item.value});
         try writer.objectEnd();
 
         if (idx % 10 == 9) {
@@ -251,7 +251,7 @@ pub fn step_list_todos_streaming(ctx: *zerver.CtxBase) !zerver.Decision {
 // ============================================================================
 
 pub fn example_nested_streaming() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -263,13 +263,13 @@ pub fn example_nested_streaming() !void {
     try writer.keyValue("timestamp", "2025-10-22T10:30:00Z");
 
     // Nested data object
-    try writer.buffer.writer().print(",\"data\":", .{});
+    try writer.buffer.print(allocator, ",\"data\":", .{});
     try writer.objectStart();
 
     try writer.keyValue("total_items", "42");
 
     // Nested filters array
-    try writer.buffer.writer().print(",\"filters\":", .{});
+    try writer.buffer.print(allocator, ",\"filters\":", .{});
     try writer.arrayStart();
 
     try writer.stringValue("active");

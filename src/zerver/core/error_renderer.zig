@@ -32,8 +32,8 @@ pub const ErrorRenderer = struct {
     pub fn render(allocator: std.mem.Allocator, error_val: types.Error) !types.Response {
         const status = errorCodeToStatus(error_val.kind);
 
-        // Build JSON error response
-        var buf = std.ArrayList(u8).initCapacity(allocator, 256) catch {
+        // Build JSON error response using Zig 0.17 std.Io.Writer.Allocating
+        var aw = std.Io.Writer.Allocating.initCapacity(allocator, 256) catch {
             // Fallback error response when allocation fails
             const fallback_headers = &[_]types.Header{
                 .{ .name = "Content-Type", .value = "text/plain" },
@@ -44,15 +44,9 @@ pub const ErrorRenderer = struct {
                 .body = .{ .complete = "Internal Server Error" },
             };
         };
+        defer aw.deinit();
 
-        // Performance Note: Could maintain a thread-local pool of pre-allocated buffers (256-1KB).
-        // Benefits: Eliminates ~1 allocation per error response, improves error path latency by ~10-20%.
-        // Implementation: Thread-local LIFO stack of std.ArrayList(u8) with max pool size of 8-16 buffers.
-        // Tradeoff: Adds 2-16KB memory overhead per thread but makes error responses ~10% faster.
-        // Current approach is simpler and errors are infrequent enough that pooling may not be worth complexity.
-        defer buf.deinit(allocator);
-
-        const writer = buf.writer(allocator);
+        const writer = &aw.writer;
         try writer.writeAll("{\"error\":{\"code\":");
         try writer.print("{}", .{error_val.kind});
         try writer.writeAll(",\"what\":");
@@ -61,7 +55,7 @@ pub const ErrorRenderer = struct {
         try escapeJsonString(writer, error_val.ctx.key);
         try writer.writeAll("}}");
 
-        const body = try allocator.dupe(u8, buf.items);
+        const body = try aw.toOwnedSlice();
 
         return types.Response{
             .status = status,
@@ -108,7 +102,7 @@ pub const ErrorRenderer = struct {
 
 /// Test the error renderer
 pub fn testErrorRenderer() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

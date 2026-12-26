@@ -73,6 +73,14 @@ typedef int (*SetBodyFn)(
     size_t body_len
 );
 
+/// Read request path into caller-provided buffer.
+/// Returns: bytes written on success, negative value on error.
+typedef int (*GetPathFn)(
+    RequestContext* request,
+    char* path_buf,
+    size_t path_buf_len
+);
+
 // ============================================================================
 // Route Registration API
 // ============================================================================
@@ -107,13 +115,15 @@ typedef struct {
     SetStatusFn setStatus;
     SetHeaderFn setHeader;
     SetBodyFn setBody;
+
+    /// Request inspection function (for DLL handlers to read path)
+    GetPathFn getPath;
 } ServerAdapter;
 
-// Compile-time assertions for ABI stability
-// On aarch64-apple-darwin: void* = 8 bytes, function pointers = 8 bytes
-// ServerAdapter = 2*8 (pointers) + 4*8 (fn ptrs) = 48 bytes, align = 8
-_Static_assert(sizeof(ServerAdapter) == 48, "ServerAdapter size must be 48 bytes");
-_Static_assert(_Alignof(ServerAdapter) == 8, "ServerAdapter alignment must be 8 bytes");
+// Compile-time assertions for ABI stability across 32-bit and 64-bit targets.
+// ServerAdapter = 2 data pointers + 5 function pointers = 7 pointer-sized fields.
+_Static_assert(sizeof(ServerAdapter) == sizeof(void*) * 7, "ServerAdapter size must equal 7 pointer-sized fields");
+_Static_assert(_Alignof(ServerAdapter) == _Alignof(void*), "ServerAdapter alignment must match pointer alignment");
 
 // ============================================================================
 // DLL Feature Interface (exported by DLLs)

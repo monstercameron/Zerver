@@ -21,11 +21,12 @@
 const std = @import("std");
 const step_context = @import("step_context.zig");
 const slog = @import("../observability/slog.zig");
+const runtime_io = @import("io.zig");
 
 pub const StepQueue = struct {
     allocator: std.mem.Allocator,
-    mutex: std.Thread.Mutex,
-    cond: std.Thread.Condition,
+    mutex: runtime_io.Mutex,
+    cond: runtime_io.Condition,
     queue: std.ArrayList(*step_context.StepExecutionContext),
     accepting: std.atomic.Value(bool),
     label: []const u8,
@@ -43,7 +44,7 @@ pub const StepQueue = struct {
             .allocator = allocator,
             .mutex = .{},
             .cond = .{},
-            .queue = .{},
+            .queue = .empty,
             .accepting = std.atomic.Value(bool).init(true),
             .label = label,
             .total_enqueued = std.atomic.Value(u64).init(0),
@@ -63,25 +64,30 @@ pub const StepQueue = struct {
     pub fn deinit(self: *StepQueue) void {
         self.shutdown();
 
-        // Cleanup any remaining contexts
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const allocator = self.allocator;
 
-        for (self.queue.items) |ctx| {
-            ctx.deinit();
+        // Cleanup any remaining contexts while holding the mutex,
+        // then release the mutex BEFORE destroying `self`.
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            for (self.queue.items) |ctx| {
+                ctx.deinit();
+            }
+            self.queue.deinit(allocator);
+
+            slog.debug("step_queue_deinit", &.{
+                slog.Attr.string("queue", self.label),
+                slog.Attr.uint("total_enqueued", self.total_enqueued.load(.seq_cst)),
+                slog.Attr.uint("total_dequeued", self.total_dequeued.load(.seq_cst)),
+                slog.Attr.uint("total_parked", self.total_parked.load(.seq_cst)),
+                slog.Attr.uint("total_resumed", self.total_resumed.load(.seq_cst)),
+                slog.Attr.uint("peak_depth", @as(u64, @intCast(self.peak_depth.load(.seq_cst)))),
+            });
         }
-        self.queue.deinit(self.allocator);
 
-        slog.debug("step_queue_deinit", &.{
-            slog.Attr.string("queue", self.label),
-            slog.Attr.uint("total_enqueued", self.total_enqueued.load(.seq_cst)),
-            slog.Attr.uint("total_dequeued", self.total_dequeued.load(.seq_cst)),
-            slog.Attr.uint("total_parked", self.total_parked.load(.seq_cst)),
-            slog.Attr.uint("total_resumed", self.total_resumed.load(.seq_cst)),
-            slog.Attr.uint("peak_depth", @as(u64, @intCast(self.peak_depth.load(.seq_cst)))),
-        });
-
-        self.allocator.destroy(self);
+        allocator.destroy(self);
     }
 
     /// Enqueue a new step context (from initial request handler)
@@ -173,7 +179,7 @@ pub const StepQueue = struct {
         }
 
         // Find highest priority item (lowest score)
-        const now_ms = std.time.milliTimestamp();
+        const now_ms = runtime_io.nowMs();
         var best_index: usize = 0;
         var best_score: i64 = calculatePriority(self.queue.items[0], now_ms);
 

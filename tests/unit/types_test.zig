@@ -2,56 +2,71 @@
 const std = @import("std");
 const zerver = @import("zerver");
 
-const AdvancedRetryPolicy = zerver.AdvancedRetryPolicy;
-const BackoffStrategy = zerver.BackoffStrategy;
+const Retry = zerver.Retry;
+const Effect = zerver.Effect;
+const EffectResult = zerver.EffectResult;
+const EffectExecOptions = zerver.EffectExecOptions;
 const Response = zerver.Response;
 
 fn expectEqual(comptime T: type, expected: T, actual: T) !void {
     try std.testing.expectEqual(expected, actual);
 }
 
-test "AdvancedRetryPolicy.calculateDelay handles backoff strategies" {
-    const policy_no = AdvancedRetryPolicy{
-        .backoff_strategy = BackoffStrategy.NoBackoff,
-        .initial_delay_ms = 123,
-        .max_delay_ms = 456,
-    };
-    try expectEqual(u32, 0, policy_no.calculateDelay(0));
-    try expectEqual(u32, 0, policy_no.calculateDelay(3));
+test "Retry policy defaults and custom configuration" {
+    const default_policy = Retry{};
+    try expectEqual(u8, 0, default_policy.max);
+    try expectEqual(u32, 10, default_policy.initial_backoff_ms);
+    try expectEqual(u32, 5000, default_policy.max_backoff_ms);
+    try expectEqual(f32, 1.5, default_policy.backoff_multiplier);
+    try std.testing.expect(!default_policy.jitter_enabled);
 
-    const policy_linear = AdvancedRetryPolicy{
-        .backoff_strategy = BackoffStrategy.Linear,
-        .initial_delay_ms = 100,
-        .max_delay_ms = 250,
+    const custom_policy = Retry{
+        .max = 3,
+        .initial_backoff_ms = 50,
+        .max_backoff_ms = 1000,
+        .backoff_multiplier = 2.0,
+        .jitter_enabled = true,
     };
-    try expectEqual(u32, 0, policy_linear.calculateDelay(0));
-    try expectEqual(u32, 100, policy_linear.calculateDelay(1));
-    try expectEqual(u32, 200, policy_linear.calculateDelay(2));
-    try expectEqual(u32, 250, policy_linear.calculateDelay(3)); // capped
+    try expectEqual(u8, 3, custom_policy.max);
+    try std.testing.expect(custom_policy.jitter_enabled);
+}
 
-    const policy_exp = AdvancedRetryPolicy{
-        .backoff_strategy = BackoffStrategy.Exponential,
-        .initial_delay_ms = 100,
-        .max_delay_ms = 400,
-    };
-    try expectEqual(u32, 0, policy_exp.calculateDelay(0));
-    try expectEqual(u32, 100, policy_exp.calculateDelay(1));
-    try expectEqual(u32, 150, policy_exp.calculateDelay(2));
-    try expectEqual(u32, 225, policy_exp.calculateDelay(3));
-    try expectEqual(u32, 337, policy_exp.calculateDelay(4));
-    try expectEqual(u32, 400, policy_exp.calculateDelay(5)); // capped
+test "Effect static constructors and EffectExecOptions defaults" {
+    const opts = EffectExecOptions{};
+    try expectEqual(u32, 1000, opts.timeout_ms);
 
-    const policy_fib = AdvancedRetryPolicy{
-        .backoff_strategy = BackoffStrategy.Fibonacci,
-        .initial_delay_ms = 20,
-        .max_delay_ms = 100,
-    };
-    try expectEqual(u32, 0, policy_fib.calculateDelay(0));
-    try expectEqual(u32, 20, policy_fib.calculateDelay(1));
-    try expectEqual(u32, 40, policy_fib.calculateDelay(2));
-    try expectEqual(u32, 60, policy_fib.calculateDelay(3));
-    try expectEqual(u32, 100, policy_fib.calculateDelay(4));
-    try expectEqual(u32, 100, policy_fib.calculateDelay(5));
+    const e_get = Effect.dbGet(1, "posts/1");
+    try std.testing.expect(e_get == .db_get);
+    try std.testing.expectEqualStrings("posts/1", e_get.db_get.key);
+    try expectEqual(u32, 1, e_get.db_get.token);
+
+    const e_http = Effect.httpPost(2, "https://example.com/api", "{}");
+    try std.testing.expect(e_http == .http_post);
+    try std.testing.expectEqualStrings("https://example.com/api", e_http.http_post.url);
+}
+
+test "EffectResult.deinit releases owned success bytes" {
+    const allocator = std.testing.allocator;
+    const owned = try allocator.dupe(u8, "payload-bytes");
+    var result: EffectResult = .{ .success = .{
+        .bytes = owned,
+        .allocator = allocator,
+    } };
+    try std.testing.expectEqualStrings("payload-bytes", result.success.bytes);
+    result.deinit();
+
+    // Unowned static bytes and failures are safe to deinit
+    var static_res: EffectResult = .{ .success = .{
+        .bytes = @constCast("static"),
+        .allocator = null,
+    } };
+    static_res.deinit();
+
+    var fail_res: EffectResult = .{ .failure = .{
+        .kind = zerver.ErrorCode.NotFound,
+        .ctx = .{ .what = "item", .key = "missing" },
+    } };
+    fail_res.deinit();
 }
 
 test "Response defaults map to expected HTTP semantics" {
@@ -60,29 +75,4 @@ test "Response defaults map to expected HTTP semantics" {
     try expectEqual(usize, 0, resp.headers.len);
     try std.testing.expect(resp.body == .complete);
     try std.testing.expectEqualStrings("", resp.body.complete);
-}
-
-test "ParsedRequest.deinit releases dynamic allocations" {
-    const allocator = std.testing.allocator;
-
-    var request = zerver.types.ParsedRequest{
-        .method = "GET",
-        .path = "/",
-        .headers = std.StringHashMap(std.ArrayList([]const u8)).init(allocator),
-        .query = std.StringHashMap([]const u8).init(allocator),
-        .body = "payload",
-        .client_ip = "127.0.0.1",
-    };
-
-    {
-        const entry = try request.headers.getOrPut("accept");
-        if (!entry.found_existing) {
-            entry.value_ptr.* = try std.ArrayList([]const u8).initCapacity(allocator, 1);
-        }
-        try entry.value_ptr.*.append(allocator, "application/json");
-    }
-
-    try request.query.put("page", "1");
-
-    request.deinit();
 }

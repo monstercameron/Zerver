@@ -34,7 +34,7 @@ fn error_handler(ctx: *zerver.CtxBase) !zerver.Decision {
     );
 
     const error_ctx: domain.ErrorContext = .{
-        .error_code = @enumFromInt(error_info.kind),
+        .error_code = @fromBackingInt(error_info.kind),
         .message = error_info.ctx.what,
         .resource = error_info.ctx.key,
     };
@@ -84,10 +84,9 @@ fn mock_effect_handler(
 // MAIN: SERVER SETUP
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    zerver.runtime_io.setGlobalIo(init.io);
+    const allocator = init.gpa;
 
     // Display banner
     slog.infof("", .{});

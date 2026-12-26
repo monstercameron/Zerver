@@ -26,7 +26,7 @@ pub const ResponseBuilder = struct {
     pub fn init(allocator: std.mem.Allocator) ResponseBuilder {
         return .{
             .allocator = allocator,
-            .headers = std.ArrayList(Header){},
+            .headers = .empty,
         };
     }
 
@@ -67,7 +67,7 @@ pub fn responseSetHeader(
         return 1;
     };
 
-    response.headers.append(.{ .name = name, .value = value }) catch {
+    response.headers.append(response.allocator, .{ .name = name, .value = value }) catch {
         response.allocator.free(name);
         response.allocator.free(value);
         return 1;
@@ -134,7 +134,7 @@ pub fn addRouteWrapper(
     handler: dll_abi.HandlerFn,
 ) callconv(.c) c_int {
     const router: *AtomicRouter = @ptrCast(@alignCast(router_opaque));
-    const method: route_types.Method = @enumFromInt(method_int);
+    const method: route_types.Method = @fromBackingInt(method_int);
     const path: []const u8 = path_ptr[0..path_len];
 
     // Create bridge step

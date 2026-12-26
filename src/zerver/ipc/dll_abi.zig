@@ -75,6 +75,14 @@ pub const SetBodyFn = *const fn (
     body_len: usize,
 ) callconv(.c) c_int;
 
+/// Read request path into caller-provided buffer.
+/// Returns number of bytes written (excluding null terminator) on success, or negative on error.
+pub const GetPathFn = *const fn (
+    request: *RequestContext,
+    path_buf: [*c]u8,
+    path_buf_len: usize,
+) callconv(.c) c_int;
+
 // ============================================================================
 // Route Registration API
 // ============================================================================
@@ -108,18 +116,26 @@ pub const ServerAdapter = extern struct {
     setStatus: SetStatusFn,
     setHeader: SetHeaderFn,
     setBody: SetBodyFn,
+
+    /// Request inspection function (for DLL handlers to read path)
+    getPath: GetPathFn,
 };
 
-// Compile-time assertions for ABI stability
-// On aarch64-apple-darwin: void* = 8 bytes, function pointers = 8 bytes
-// ServerAdapter = 2*8 (pointers) + 4*8 (fn ptrs) = 48 bytes, align = 8
+// Compile-time assertions for ABI stability across 32-bit and 64-bit targets.
+// ServerAdapter = 2 data pointers + 5 function pointers = 7 pointer-sized fields.
 comptime {
-    if (@sizeOf(ServerAdapter) != 48) {
-        @compileError("ServerAdapter size must be 48 bytes (got " ++ @typeName(@TypeOf(@sizeOf(ServerAdapter))) ++ ")");
+    if (@sizeOf(ServerAdapter) != @sizeOf(*anyopaque) * 7) {
+        @compileError("ServerAdapter size must equal 7 pointer-sized fields");
     }
-    if (@alignOf(ServerAdapter) != 8) {
-        @compileError("ServerAdapter alignment must be 8 bytes");
+    if (@alignOf(ServerAdapter) != @alignOf(*anyopaque)) {
+        @compileError("ServerAdapter alignment must match pointer alignment");
     }
+}
+
+test "ServerAdapter ABI layout" {
+    try std.testing.expectEqual(@sizeOf(*anyopaque) * 7, @sizeOf(ServerAdapter));
+    try std.testing.expectEqual(@alignOf(*anyopaque), @alignOf(ServerAdapter));
+    try std.testing.expectEqual(@as(usize, @sizeOf(*anyopaque) * 6), @offsetOf(ServerAdapter, "getPath"));
 }
 
 // ============================================================================

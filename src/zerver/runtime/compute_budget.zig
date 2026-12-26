@@ -10,6 +10,12 @@
 const std = @import("std");
 const types = @import("../core/types.zig");
 const slog = @import("../observability/slog.zig");
+const runtime_io = @import("io.zig");
+
+fn getEnvVar(name: [*:0]const u8) ?[]const u8 {
+    const ptr = std.c.getenv(name) orelse return null;
+    return std.mem.span(ptr);
+}
 
 /// Global compute budget configuration
 pub const ComputeBudgetConfig = struct {
@@ -34,19 +40,19 @@ pub const ComputeBudgetConfig = struct {
     pub fn fromEnv() ComputeBudgetConfig {
         var config = ComputeBudgetConfig{};
 
-        if (std.posix.getenv("ZER_VER_MAX_REQUEST_CPU_MS")) |val| {
+        if (getEnvVar("ZER_VER_MAX_REQUEST_CPU_MS")) |val| {
             config.max_request_cpu_ms = std.fmt.parseInt(u32, val, 10) catch config.max_request_cpu_ms;
         }
 
-        if (std.posix.getenv("ZER_VER_MAX_TASK_CPU_MS")) |val| {
+        if (getEnvVar("ZER_VER_MAX_TASK_CPU_MS")) |val| {
             config.max_task_cpu_ms = std.fmt.parseInt(u32, val, 10) catch config.max_task_cpu_ms;
         }
 
-        if (std.posix.getenv("ZER_VER_ENFORCE_BUDGETS")) |val| {
+        if (getEnvVar("ZER_VER_ENFORCE_BUDGETS")) |val| {
             config.enforce_budgets = std.mem.eql(u8, val, "true") or std.mem.eql(u8, val, "1");
         }
 
-        if (std.posix.getenv("ZER_VER_PARK_ON_EXCEEDED")) |val| {
+        if (getEnvVar("ZER_VER_PARK_ON_EXCEEDED")) |val| {
             config.park_on_exceeded = std.mem.eql(u8, val, "true") or std.mem.eql(u8, val, "1");
         }
 
@@ -66,7 +72,7 @@ pub const RequestBudget = struct {
 
     // Task tracking
     task_budgets: std.AutoHashMap(u32, TaskBudget), // token -> budget
-    mutex: std.Thread.Mutex,
+    mutex: runtime_io.Mutex,
 
     pub fn init(allocator: std.mem.Allocator, config: ComputeBudgetConfig) !*RequestBudget {
         const self = try allocator.create(RequestBudget);
@@ -128,7 +134,7 @@ pub const RequestBudget = struct {
             .used_ms = 0,
             .priority = task.priority,
             .yield_interval_ms = task.cooperative_yield_interval_ms,
-            .started_at_ns = std.time.nanoTimestamp(),
+            .started_at_ns = runtime_io.monotonicNs(),
         });
 
         _ = self.task_count.fetchAdd(1, .seq_cst);
@@ -168,7 +174,7 @@ pub const RequestBudget = struct {
         defer self.mutex.unlock();
 
         if (self.task_budgets.get(token)) |budget| {
-            const elapsed_ns = std.time.nanoTimestamp() - budget.started_at_ns;
+            const elapsed_ns = runtime_io.monotonicNs() - budget.started_at_ns;
             const elapsed_ms = @as(u32, @intCast(@divTrunc(elapsed_ns, std.time.ns_per_ms)));
             return elapsed_ms >= budget.yield_interval_ms;
         }

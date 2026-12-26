@@ -10,6 +10,7 @@
 /// - Thread-safe operations
 const std = @import("std");
 const builtin = @import("builtin");
+const runtime_io = @import("../runtime/io.zig");
 
 /// Log levels ordered by severity
 pub const Level = enum(i8) {
@@ -58,15 +59,7 @@ pub const Attr = struct {
         duration: i64, // nanoseconds
         any: *const anyopaque, // for custom types
 
-        pub fn format(
-            self: Value,
-            comptime fmt: []const u8,
-            options: std.fmt.FormatOptions,
-            writer: anytype,
-        ) !void {
-            _ = fmt;
-            _ = options;
-
+        pub fn format(self: Value, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             switch (self) {
                 .string => |s| try writer.writeAll(s),
                 .enum_tag => |s| try writer.writeAll(s),
@@ -133,8 +126,8 @@ pub const Handler = union(enum) {
 
     pub fn enabled(self: Handler, level: Level) bool {
         switch (self) {
-            .text => |th| return @intFromEnum(level) >= @intFromEnum(th.min_level),
-            .json => |jh| return @intFromEnum(level) >= @intFromEnum(jh.min_level),
+            .text => |th| return @backingInt(level) >= @backingInt(th.min_level),
+            .json => |jh| return @backingInt(level) >= @backingInt(jh.min_level),
         }
     }
 };
@@ -143,7 +136,7 @@ pub const Handler = union(enum) {
 pub const TextHandler = struct {
     writeFn: *const fn ([]const u8) anyerror!usize,
     min_level: Level,
-    mutex: std.Thread.Mutex = .{},
+    mutex: runtime_io.Mutex = .{},
 
     pub fn init(writeFn: *const fn ([]const u8) anyerror!usize, min_level: Level) TextHandler {
         return .{
@@ -160,50 +153,76 @@ pub const TextHandler = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        var line = std.ArrayList(u8).initCapacity(std.heap.page_allocator, 256) catch return;
-        defer line.deinit(std.heap.page_allocator);
-
-        const writer = line.writer(std.heap.page_allocator);
-        writer.print("{} [{s}] {s}", .{
-            @divFloor(record.time, std.time.ns_per_s),
-            record.level.string(),
-            record.message,
-        }) catch return;
-
-        for (record.attrs) |attr| {
-            writer.writeByte(' ') catch return;
-            writer.writeAll(attr.key) catch return;
-            writer.writeAll("=") catch return;
-            switch (attr.value) {
-                .string => |s| {
-                    writer.writeByte('"') catch return;
-                    writer.writeAll(s) catch return;
-                    writer.writeByte('"') catch return;
-                },
-                .enum_tag => |s| {
-                    writer.writeAll(s) catch return;
-                },
-                .int => |i| writer.print("{d}", .{i}) catch return,
-                .uint => |u| writer.print("{d}", .{u}) catch return,
-                .float => |f| writer.print("{d}", .{f}) catch return,
-                .bool => |b| writer.print("{}", .{b}) catch return,
-                .duration => |d| writer.print("{d}ns", .{d}) catch return,
-                .any => writer.writeAll("<any>") catch return,
-            }
+        var stack_buf: [2048]u8 = undefined;
+        var fbs = std.Io.Writer.fixed(&stack_buf);
+        if (formatTextRecord(&fbs, record)) {
+            _ = try self.writeFn(fbs.buffered());
+            return;
         }
 
-        writer.writeByte('\n') catch return;
-
-        const msg = line.items;
-        _ = try self.writeFn(msg);
+        // Fallback to smp_allocator only when the formatted record exceeds 2 KB.
+        var out = std.Io.Writer.Allocating.initCapacity(std.heap.smp_allocator, 4096) catch return;
+        defer out.deinit();
+        if (!formatTextRecord(&out.writer, record)) return;
+        _ = try self.writeFn(out.written());
     }
 };
+
+fn formatTextRecord(writer: *std.Io.Writer, record: Record) bool {
+    writer.print("{} [{s}] {s}", .{
+        @divFloor(record.time, std.time.ns_per_s),
+        record.level.string(),
+        record.message,
+    }) catch return false;
+
+    for (record.attrs) |attr| {
+        writer.writeByte(' ') catch return false;
+        writer.writeAll(attr.key) catch return false;
+        writer.writeAll("=") catch return false;
+        switch (attr.value) {
+            .string => |s| {
+                writer.writeByte('"') catch return false;
+                writer.writeAll(s) catch return false;
+                writer.writeByte('"') catch return false;
+            },
+            .enum_tag => |s| writer.writeAll(s) catch return false,
+            .int => |i| writer.print("{d}", .{i}) catch return false,
+            .uint => |u| writer.print("{d}", .{u}) catch return false,
+            .float => |f| writer.print("{d}", .{f}) catch return false,
+            .bool => |b| writer.print("{}", .{b}) catch return false,
+            .duration => |d| writer.print("{d}ns", .{d}) catch return false,
+            .any => writer.writeAll("<any>") catch return false,
+        }
+    }
+
+    writer.writeByte('\n') catch return false;
+    return true;
+}
+
+fn writeJsonEscaped(writer: *std.Io.Writer, value: []const u8) !void {
+    for (value) |c| {
+        switch (c) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            else => {
+                if (c < 0x20) {
+                    try writer.print("\\u{x:0>4}", .{@as(u16, c)});
+                } else {
+                    try writer.writeByte(c);
+                }
+            },
+        }
+    }
+}
 
 /// JSON handler that outputs structured JSON log lines
 pub const JSONHandler = struct {
     writeFn: *const fn ([]const u8) anyerror!usize,
     min_level: Level,
-    mutex: std.Thread.Mutex = .{},
+    mutex: runtime_io.Mutex = .{},
 
     pub fn init(writeFn: *const fn ([]const u8) anyerror!usize, min_level: Level) JSONHandler {
         return .{
@@ -220,53 +239,62 @@ pub const JSONHandler = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        var buf = std.ArrayList(u8).initCapacity(std.heap.page_allocator, 512) catch return;
-        defer buf.deinit(std.heap.page_allocator);
-
-        const writer = buf.writer(std.heap.page_allocator);
-        try writer.writeAll("{\"time\":");
-        try writer.print("{}", .{record.time});
-        try writer.writeAll(",\"level\":\"");
-        try writer.writeAll(record.level.string());
-        try writer.writeAll("\",\"msg\":\"");
-        try writer.writeAll(record.message);
-        try writer.writeAll("\"");
-
-        if (record.attrs.len > 0) {
-            try writer.writeAll(",\"attrs\":{");
-            for (record.attrs, 0..) |attr, idx| {
-                if (idx > 0) try writer.writeByte(',');
-                try writer.writeByte('"');
-                try writer.writeAll(attr.key);
-                try writer.writeAll("\":");
-                switch (attr.value) {
-                    .string => |s| {
-                        try writer.writeByte('"');
-                        try writer.writeAll(s);
-                        try writer.writeByte('"');
-                    },
-                    .enum_tag => |s| {
-                        try writer.writeByte('"');
-                        try writer.writeAll(s);
-                        try writer.writeByte('"');
-                    },
-                    .int => |i| try writer.print("{d}", .{i}),
-                    .uint => |u| try writer.print("{d}", .{u}),
-                    .float => |f| try writer.print("{d}", .{f}),
-                    .bool => |b| try writer.print("{}", .{b}),
-                    .duration => |d| try writer.print("{d}", .{d}),
-                    .any => try writer.writeAll("\"<any>\""),
-                }
-            }
-            try writer.writeAll("}");
+        var stack_buf: [2048]u8 = undefined;
+        var fbs = std.Io.Writer.fixed(&stack_buf);
+        if (formatJsonRecord(&fbs, record)) {
+            _ = try self.writeFn(fbs.buffered());
+            return;
         }
 
-        try writer.writeAll("}\n");
-
-        const msg = buf.items;
-        _ = try self.writeFn(msg);
+        // Fallback to smp_allocator only when the formatted record exceeds 2 KB.
+        var out = std.Io.Writer.Allocating.initCapacity(std.heap.smp_allocator, 4096) catch return;
+        defer out.deinit();
+        if (!formatJsonRecord(&out.writer, record)) return;
+        _ = try self.writeFn(out.written());
     }
 };
+
+fn formatJsonRecord(writer: *std.Io.Writer, record: Record) bool {
+    writer.writeAll("{\"time\":") catch return false;
+    writer.print("{}", .{record.time}) catch return false;
+    writer.writeAll(",\"level\":\"") catch return false;
+    writer.writeAll(record.level.string()) catch return false;
+    writer.writeAll("\",\"msg\":\"") catch return false;
+    writeJsonEscaped(writer, record.message) catch return false;
+    writer.writeAll("\"") catch return false;
+
+    if (record.attrs.len > 0) {
+        writer.writeAll(",\"attrs\":{") catch return false;
+        for (record.attrs, 0..) |attr, idx| {
+            if (idx > 0) writer.writeByte(',') catch return false;
+            writer.writeByte('"') catch return false;
+            writeJsonEscaped(writer, attr.key) catch return false;
+            writer.writeAll("\":") catch return false;
+            switch (attr.value) {
+                .string => |s| {
+                    writer.writeByte('"') catch return false;
+                    writeJsonEscaped(writer, s) catch return false;
+                    writer.writeByte('"') catch return false;
+                },
+                .enum_tag => |s| {
+                    writer.writeByte('"') catch return false;
+                    writeJsonEscaped(writer, s) catch return false;
+                    writer.writeByte('"') catch return false;
+                },
+                .int => |i| writer.print("{d}", .{i}) catch return false,
+                .uint => |u| writer.print("{d}", .{u}) catch return false,
+                .float => |f| writer.print("{d}", .{f}) catch return false,
+                .bool => |b| writer.print("{}", .{b}) catch return false,
+                .duration => |d| writer.print("{d}", .{d}) catch return false,
+                .any => writer.writeAll("\"<any>\"") catch return false,
+            }
+        }
+        writer.writeAll("}") catch return false;
+    }
+
+    writer.writeAll("}\n") catch return false;
+    return true;
+}
 
 /// Logger is the main logging interface
 pub const Logger = struct {
@@ -287,7 +315,7 @@ pub const Logger = struct {
 
         return .{
             .handler = self.handler,
-            .context = try new_context.toOwnedSlice(),
+            .context = try new_context.toOwnedSlice(allocator),
         };
     }
 
@@ -314,12 +342,22 @@ pub const Logger = struct {
     fn log(self: Logger, level: Level, msg: []const u8, attrs: []const Attr, src: std.builtin.SourceLocation) void {
         if (!self.handler.enabled(level)) return;
 
-        // Combine context and provided attributes
-        var all_attrs = std.ArrayList(Attr).initCapacity(std.heap.page_allocator, self.context.len + attrs.len) catch return;
-        defer all_attrs.deinit(std.heap.page_allocator);
+        var stack_attrs: [16]Attr = undefined;
+        var heap_attrs: std.ArrayList(Attr) = .empty;
+        defer if (heap_attrs.capacity > 0) heap_attrs.deinit(std.heap.smp_allocator);
 
-        all_attrs.appendSliceAssumeCapacity(self.context);
-        all_attrs.appendSliceAssumeCapacity(attrs);
+        const combined: []const Attr = if (self.context.len == 0)
+            attrs
+        else if (self.context.len + attrs.len <= stack_attrs.len) blk: {
+            @memcpy(stack_attrs[0..self.context.len], self.context);
+            @memcpy(stack_attrs[self.context.len .. self.context.len + attrs.len], attrs);
+            break :blk stack_attrs[0 .. self.context.len + attrs.len];
+        } else blk: {
+            heap_attrs = std.ArrayList(Attr).initCapacity(std.heap.smp_allocator, self.context.len + attrs.len) catch return;
+            heap_attrs.appendSliceAssumeCapacity(self.context);
+            heap_attrs.appendSliceAssumeCapacity(attrs);
+            break :blk heap_attrs.items;
+        };
 
         const record = Record{
             .level = level,
@@ -329,20 +367,57 @@ pub const Logger = struct {
                 .function = src.fn_name,
                 .line = src.line,
             },
-            .time = @intCast(std.time.nanoTimestamp()),
-            .attrs = all_attrs.toOwnedSlice(std.heap.page_allocator) catch return,
+            .time = @intCast(runtime_io.nowNs()),
+            .attrs = combined,
         };
 
         self.handler.handle(record) catch {};
     }
 };
 
-/// Global default logger
+/// Global default logger (defaults to Level.Info to eliminate hot-path debug overhead).
+var active_min_level = std.atomic.Value(i8).init(@backingInt(Level.Info));
 var default_logger: ?Logger = null;
-var default_mutex: std.Thread.Mutex = .{};
+var default_mutex: runtime_io.Mutex = .{};
 var default_text_handler: ?TextHandler = null;
-var file_log: ?std.fs.File = null;
-var file_log_mutex: std.Thread.Mutex = .{};
+var file_log: ?std.Io.File = null;
+var file_log_offset: u64 = 0;
+var file_log_mutex: runtime_io.Mutex = .{};
+
+fn handlerMinLevel(handler: Handler) Level {
+    return switch (handler) {
+        .text => |th| th.min_level,
+        .json => |jh| jh.min_level,
+    };
+}
+
+fn levelFromInt(val: i8) Level {
+    if (val <= @backingInt(Level.Debug)) return .Debug;
+    if (val <= @backingInt(Level.Info)) return .Info;
+    if (val <= @backingInt(Level.Warn)) return .Warn;
+    return .Error;
+}
+
+/// Lock-free check whether `level` is enabled on the default global logger.
+pub inline fn isEnabled(level: Level) bool {
+    return @backingInt(level) >= active_min_level.load(.monotonic);
+}
+
+/// Update the minimum level on the default logger (both atomic fast-path and active handler).
+pub fn setMinLevel(level: Level) void {
+    active_min_level.store(@backingInt(level), .monotonic);
+    default_mutex.lock();
+    defer default_mutex.unlock();
+    if (default_logger) |logger| {
+        switch (logger.handler) {
+            .text => |th| th.min_level = level,
+            .json => |jh| jh.min_level = level,
+        }
+    }
+    if (default_text_handler) |*th| {
+        th.min_level = level;
+    }
+}
 
 fn combinedWriter(bytes: []const u8) anyerror!usize {
     // Always mirror logs to the console
@@ -351,50 +426,57 @@ fn combinedWriter(bytes: []const u8) anyerror!usize {
     file_log_mutex.lock();
     defer file_log_mutex.unlock();
 
-    if (file_log) |*file| {
-        try file.writeAll(bytes);
+    if (file_log) |file| {
+        try file.writePositionalAll(runtime_io.io(), bytes, file_log_offset);
+        file_log_offset += bytes.len;
     }
 
     return bytes.len;
 }
 
 pub fn setupDefaultLoggerWithFile(path: []const u8) !void {
-    const cwd = std.fs.cwd();
+    const io = runtime_io.io();
+    const cwd = std.Io.Dir.cwd();
 
     if (std.fs.path.dirname(path)) |dir| {
         if (dir.len > 0) {
-            cwd.makePath(dir) catch |caught_err| switch (caught_err) {
+            cwd.createDirPath(io, dir) catch |caught_err| switch (caught_err) {
                 error.PathAlreadyExists => {},
                 else => return caught_err,
             };
         }
     }
 
-    var file = try cwd.createFile(path, .{
+    const file = try cwd.createFile(io, path, .{
         .truncate = false,
     });
-    try file.seekFromEnd(0);
+    const offset = file.length(io) catch 0;
 
     file_log_mutex.lock();
-    if (file_log) |*existing| {
-        existing.close();
+    if (file_log) |existing| {
+        existing.close(io);
     }
     file_log = file;
+    file_log_offset = offset;
     file_log_mutex.unlock();
 
-    default_text_handler = TextHandler.init(combinedWriter, .Debug);
+    const min_level = levelFromInt(active_min_level.load(.monotonic));
+    default_mutex.lock();
+    default_text_handler = TextHandler.init(combinedWriter, min_level);
     const handler = default_text_handler.?.handler();
-    const logger = Logger.init(handler);
-    setDefault(logger);
+    default_logger = Logger.init(handler);
+    active_min_level.store(@backingInt(min_level), .monotonic);
+    default_mutex.unlock();
 }
 
 pub fn closeDefaultLoggerFile() void {
     file_log_mutex.lock();
     defer file_log_mutex.unlock();
 
-    if (file_log) |*file| {
-        file.close();
+    if (file_log) |file| {
+        file.close(runtime_io.io());
         file_log = null;
+        file_log_offset = 0;
     }
 }
 
@@ -403,6 +485,7 @@ pub fn setDefault(logger: Logger) void {
     default_mutex.lock();
     defer default_mutex.unlock();
     default_logger = logger;
+    active_min_level.store(@backingInt(handlerMinLevel(logger.handler)), .monotonic);
 }
 
 /// Get the default logger
@@ -414,35 +497,51 @@ pub fn default() Logger {
         return logger;
     }
 
-    // Create a persistent default text handler
-    default_text_handler = TextHandler.init(debugWriter, .Debug);
+    // Create a persistent default text handler defaulting to .Info
+    const min_level = levelFromInt(active_min_level.load(.monotonic));
+    default_text_handler = TextHandler.init(debugWriter, min_level);
     const handler = default_text_handler.?.handler();
     const logger = Logger.init(handler);
     default_logger = logger;
     return logger;
 }
 
-/// Convenience functions for the default logger
+/// Convenience functions for the default logger (lock-free fast-path drop)
 pub fn debug(msg: []const u8, attrs: []const Attr) void {
+    if (@backingInt(Level.Debug) < active_min_level.load(.monotonic)) return;
     default().debug(msg, attrs);
 }
 
 pub fn info(msg: []const u8, attrs: []const Attr) void {
+    if (@backingInt(Level.Info) < active_min_level.load(.monotonic)) return;
     default().info(msg, attrs);
 }
 
 pub fn warn(msg: []const u8, attrs: []const Attr) void {
+    if (@backingInt(Level.Warn) < active_min_level.load(.monotonic)) return;
     default().warn(msg, attrs);
 }
 
 pub fn err(msg: []const u8, attrs: []const Attr) void {
+    if (@backingInt(Level.Error) < active_min_level.load(.monotonic)) return;
     default().err(msg, attrs);
 }
 
 fn logf(level: Level, comptime fmt: []const u8, args: anytype) void {
-    const msg = std.fmt.allocPrint(std.heap.page_allocator, fmt, args) catch return;
-    defer std.heap.page_allocator.free(msg);
+    if (@backingInt(level) < active_min_level.load(.monotonic)) return;
 
+    var stack_buf: [1024]u8 = undefined;
+    const msg: []const u8 = std.fmt.bufPrint(&stack_buf, fmt, args) catch {
+        const heap_msg = std.fmt.allocPrint(std.heap.smp_allocator, fmt, args) catch return;
+        defer std.heap.smp_allocator.free(heap_msg);
+        switch (level) {
+            .Debug => default().debug(heap_msg, &.{}),
+            .Info => default().info(heap_msg, &.{}),
+            .Warn => default().warn(heap_msg, &.{}),
+            .Error => default().err(heap_msg, &.{}),
+        }
+        return;
+    };
     switch (level) {
         .Debug => default().debug(msg, &.{}),
         .Info => default().info(msg, &.{}),
@@ -467,12 +566,22 @@ pub fn errf(comptime fmt: []const u8, args: anytype) void {
     logf(.Error, fmt, args);
 }
 
+var test_capture_buf: [4096]u8 = undefined;
+var test_capture_len: usize = 0;
+
+fn testCaptureWriter(bytes: []const u8) anyerror!usize {
+    const remaining = test_capture_buf.len - test_capture_len;
+    const copy_len = @min(bytes.len, remaining);
+    @memcpy(test_capture_buf[test_capture_len .. test_capture_len + copy_len], bytes[0..copy_len]);
+    test_capture_len += copy_len;
+    return bytes.len;
+}
+
 /// Test the logging library
 pub fn testLogger() !void {
-    var buf = try std.ArrayList(u8).initCapacity(std.testing.allocator, 256);
-    defer buf.deinit(std.testing.allocator);
+    test_capture_len = 0;
 
-    var text_handler = TextHandler.init(buf.writer().write, .Debug);
+    var text_handler = TextHandler.init(testCaptureWriter, .Debug);
     const handler = text_handler.handler();
     const logger = Logger.init(handler);
 
@@ -497,13 +606,56 @@ pub fn testLogger() !void {
         Attr.duration("retry_after", 5000000000), // 5 seconds in nanoseconds
     });
 
-    // Check that output was generated
-    try std.testing.expect(buf.items.len > 0);
+    try std.testing.expect(test_capture_len > 0);
 }
 
 /// Simple debug writer for console output
 pub fn debugWriter(bytes: []const u8) anyerror!usize {
-    var stdout = std.fs.File.stdout();
-    try stdout.writeAll(bytes);
+    const stdout = std.Io.File.stdout();
+    try stdout.writeStreamingAll(runtime_io.io(), bytes);
     return bytes.len;
+}
+
+test "slog TextHandler and JSONHandler" {
+    try testLogger();
+
+    const text_output = test_capture_buf[0..test_capture_len];
+    try std.testing.expect(std.mem.indexOf(u8, text_output, "[INFO] Server started port=\"8080\" workers=4") != null);
+
+    test_capture_len = 0;
+    var json_handler = JSONHandler.init(testCaptureWriter, .Info);
+    const logger = Logger.init(json_handler.handler());
+    logger.debug("ignored", &.{});
+    logger.warn("quoted \"msg\"", &.{Attr.string("k", "v\\1")});
+
+    const json_output = test_capture_buf[0..test_capture_len];
+    try std.testing.expect(std.mem.indexOf(u8, json_output, "ignored") == null);
+    try std.testing.expect(std.mem.indexOf(u8, json_output, "\"level\":\"WARN\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_output, "\"msg\":\"quoted \\\"msg\\\"\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_output, "\"k\":\"v\\\\1\"") != null);
+}
+
+test "slog default min level is Info and lock-free fast-path respects setMinLevel" {
+    try std.testing.expect(!isEnabled(.Debug));
+    try std.testing.expect(isEnabled(.Info));
+    try std.testing.expect(isEnabled(.Warn));
+    try std.testing.expect(isEnabled(.Error));
+
+    setMinLevel(.Warn);
+    defer setMinLevel(.Info);
+    try std.testing.expect(!isEnabled(.Info));
+    try std.testing.expect(isEnabled(.Warn));
+    debug("should be dropped before locking", &.{});
+    debugf("should not format {}", .{12345});
+}
+
+test "slog handles records larger than 2KB stack buffer" {
+    var big_buf: [2600]u8 = undefined;
+    @memset(&big_buf, 'a');
+
+    test_capture_len = 0;
+    var text_handler = TextHandler.init(testCaptureWriter, .Info);
+    const logger = Logger.init(text_handler.handler());
+    logger.info(&big_buf, &.{});
+    try std.testing.expectEqual(@as(usize, test_capture_buf.len), test_capture_len);
 }

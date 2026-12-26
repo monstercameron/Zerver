@@ -1,6 +1,7 @@
 // src/zerver/runtime/reactor/job_system.zig
 const std = @import("std");
 const slog = @import("../../observability/slog.zig");
+const runtime_io = @import("../io.zig");
 
 const AtomicOrder = std.builtin.AtomicOrder;
 
@@ -31,8 +32,8 @@ pub const InitOptions = struct {
 
 pub const JobSystem = struct {
     allocator: std.mem.Allocator,
-    mutex: std.Thread.Mutex = .{},
-    cond: std.Thread.Condition = .{},
+    mutex: runtime_io.Mutex = .{},
+    cond: runtime_io.Condition = .{},
     queue: JobQueue,
     accepting: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     workers: []std.Thread,

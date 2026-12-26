@@ -1,5 +1,6 @@
 // src/zerver/observability/telemetry.zig
 const std = @import("std");
+const runtime_io = @import("../runtime/io.zig");
 const types = @import("../core/types.zig");
 const ctx_module = @import("../core/ctx.zig");
 const tracer_module = @import("tracer.zig");
@@ -43,6 +44,8 @@ pub const RequestStartEvent = struct {
     content_length: usize,
     request_bytes: usize,
     client_ip: []const u8,
+    trace_id: []const u8 = "",
+    parent_span_id: []const u8 = "",
 };
 
 /// Summary of a request completion event.
@@ -51,6 +54,7 @@ pub const RequestEndEvent = struct {
     status_code: u16,
     outcome: []const u8,
     duration_ms: u64,
+    duration_ns: u64 = 0,
     error_ctx: ?types.ErrorCtx,
     response_content_type: []const u8,
     response_body_bytes: usize,
@@ -76,6 +80,7 @@ pub const StepEndEvent = struct {
     sequence: usize,
     outcome: []const u8,
     duration_ms: u64,
+    duration_ns: u64 = 0,
 };
 
 /// Emitted whenever a .Need is scheduled for effect execution.
@@ -112,6 +117,7 @@ pub const EffectEndEvent = struct {
     required: bool,
     success: bool,
     duration_ms: u64,
+    duration_ns: u64 = 0,
     bytes_len: ?usize,
     error_ctx: ?types.ErrorCtx,
 };
@@ -351,11 +357,13 @@ pub const RequestOutcome = struct {
 
 const Tracer = tracer_module.Tracer;
 
+const correlation = @import("correlation.zig");
+
 const StepFrame = struct {
     name: []const u8,
     layer: StepLayer,
     sequence: usize,
-    started_at_ms: i64,
+    started_at_ns: i128,
 };
 
 const EffectFrame = struct {
@@ -364,7 +372,7 @@ const EffectFrame = struct {
     need_sequence: usize,
     token: u32,
     required: bool,
-    started_at_ms: i64,
+    started_at_ns: i128,
 };
 
 /// Core telemetry structure shared across the server/request lifetime.
@@ -389,7 +397,7 @@ pub const Telemetry = struct {
     response_body_bytes: usize = 0,
     response_streaming: bool = false,
 
-    request_start_ms: i64 = 0,
+    request_start_ns: i128 = 0,
     completed: bool = false,
     cached_trace_json: ?[]const u8 = null,
 
@@ -406,8 +414,8 @@ pub const Telemetry = struct {
             .tracer = tracer,
             .subscriber = options.subscriber,
             .enable_logs = options.enable_logs,
-            .step_stack = try std.ArrayList(StepFrame).initCapacity(allocator, 8),
-            .effect_stack = try std.ArrayList(EffectFrame).initCapacity(allocator, 8),
+            .step_stack = .empty,
+            .effect_stack = .empty,
         };
     }
 
@@ -416,11 +424,27 @@ pub const Telemetry = struct {
         self.effect_stack.deinit(self.allocator);
     }
 
+    /// Returns true when at least one external telemetry subscriber is attached.
+    pub inline fn hasSubscribers(self: *const Telemetry) bool {
+        return self.subscriber != null;
+    }
+
+    inline fn wantsDebugLog(self: *const Telemetry) bool {
+        return self.enable_logs and slog.isEnabled(.Debug);
+    }
+
     pub fn requestStart(self: *Telemetry, ctx: *ctx_module.CtxBase) void {
         ctx.ensureRequestId();
         self.request_id = ctx.requestId();
         self.method = ctx.method();
         self.path = ctx.path();
+        self.request_start_ns = runtime_io.monotonicNs();
+        self.tracer.recordRequestStart();
+
+        const has_sub = self.hasSubscribers();
+        const wants_log = self.wantsDebugLog();
+        if (!has_sub and !wants_log) return;
+
         self.request_host = ctx.header("host") orelse "";
         self.request_user_agent = ctx.header("user-agent") orelse "";
         self.request_referer = ctx.header("referer") orelse "";
@@ -434,70 +458,102 @@ pub const Telemetry = struct {
         }
         self.request_bytes = ctx.request_bytes;
         self.client_ip = ctx.clientIpText();
-        self.request_start_ms = std.time.milliTimestamp();
 
-        self.tracer.recordRequestStart();
-        self.logDebug("request_start", &.{
-            slog.Attr.string("request_id", self.request_id),
-            slog.Attr.string("method", self.method),
-            slog.Attr.string("path", self.path),
-            slog.Attr.string("host", self.request_host),
-            slog.Attr.string("user_agent", self.request_user_agent),
-            slog.Attr.string("client_ip", self.client_ip),
-            slog.Attr.uint("request_bytes", @as(u64, self.request_bytes)),
-            slog.Attr.uint("content_length", @as(u64, self.request_content_length)),
-        });
+        if (wants_log) {
+            self.logDebug("request_start", &.{
+                slog.Attr.string("request_id", self.request_id),
+                slog.Attr.string("method", self.method),
+                slog.Attr.string("path", self.path),
+                slog.Attr.string("host", self.request_host),
+                slog.Attr.string("user_agent", self.request_user_agent),
+                slog.Attr.string("client_ip", self.client_ip),
+                slog.Attr.uint("request_bytes", @as(u64, self.request_bytes)),
+                slog.Attr.uint("content_length", @as(u64, self.request_content_length)),
+            });
+        }
 
-        self.emit(.{ .request_start = .{
-            .request_id = self.request_id,
-            .method = self.method,
-            .path = self.path,
-            .timestamp_ms = @as(u64, @intCast(self.request_start_ms)),
-            .host = self.request_host,
-            .user_agent = self.request_user_agent,
-            .referer = self.request_referer,
-            .accept = self.request_accept,
-            .content_type = self.request_content_type,
-            .content_length = self.request_content_length,
-            .request_bytes = self.request_bytes,
-            .client_ip = self.client_ip,
-        } });
+        if (has_sub) {
+            var trace_id: []const u8 = "";
+            var parent_span_id: []const u8 = "";
+            if (ctx.header("traceparent")) |raw_tp| {
+                if (correlation.parseTraceparentHeader(raw_tp)) |parsed| {
+                    trace_id = parsed.trace_id;
+                    parent_span_id = parsed.parent_span_id;
+                }
+            }
+            const timestamp_ms = runtime_io.nowMs();
+            self.emit(.{ .request_start = .{
+                .request_id = self.request_id,
+                .method = self.method,
+                .path = self.path,
+                .timestamp_ms = @as(u64, @intCast(timestamp_ms)),
+                .host = self.request_host,
+                .user_agent = self.request_user_agent,
+                .referer = self.request_referer,
+                .accept = self.request_accept,
+                .content_type = self.request_content_type,
+                .content_length = self.request_content_length,
+                .request_bytes = self.request_bytes,
+                .client_ip = self.client_ip,
+                .trace_id = trace_id,
+                .parent_span_id = parent_span_id,
+            } });
+        }
+    }
+
+    /// Complete the request trace without serializing `X-Zerver-Trace` JSON.
+    pub fn finishNoJson(self: *Telemetry, outcome: RequestOutcome) void {
+        if (self.completed) return;
+
+        self.completed = true;
+        self.tracer.recordRequestEnd();
+
+        const has_sub = self.hasSubscribers();
+        const wants_log = self.wantsDebugLog();
+        if (has_sub or wants_log) {
+            const now_ns = runtime_io.monotonicNs();
+            const duration_ns: u64 = if (self.request_start_ns == 0 or now_ns <= self.request_start_ns) 0 else @intCast(now_ns - self.request_start_ns);
+            const duration_ms = duration_ns / std.time.ns_per_ms;
+
+            if (wants_log) {
+                self.logDebug("request_end", &.{
+                    slog.Attr.string("request_id", self.request_id),
+                    slog.Attr.uint("status", outcome.status_code),
+                    slog.Attr.string("outcome", outcome.outcome),
+                    slog.Attr.uint("duration_ms", duration_ms),
+                    slog.Attr.uint("duration_ns", duration_ns),
+                    slog.Attr.uint("response_body_bytes", @as(u64, self.response_body_bytes)),
+                    slog.Attr.string("response_content_type", self.response_content_type),
+                    slog.Attr.bool("response_streaming", self.response_streaming),
+                    slog.Attr.uint("request_bytes", @as(u64, self.request_bytes)),
+                    slog.Attr.uint("request_content_length", @as(u64, self.request_content_length)),
+                });
+            }
+
+            if (has_sub) {
+                self.emit(.{ .request_end = .{
+                    .request_id = self.request_id,
+                    .status_code = outcome.status_code,
+                    .outcome = outcome.outcome,
+                    .duration_ms = duration_ms,
+                    .duration_ns = duration_ns,
+                    .error_ctx = outcome.error_ctx,
+                    .response_content_type = self.response_content_type,
+                    .response_body_bytes = self.response_body_bytes,
+                    .response_streaming = self.response_streaming,
+                    .request_content_length = self.request_content_length,
+                    .request_bytes = self.request_bytes,
+                } });
+            }
+        }
     }
 
     pub fn finish(self: *Telemetry, outcome: RequestOutcome, arena: std.mem.Allocator) ![]const u8 {
-        if (self.completed) {
-            return self.cached_trace_json orelse "";
+        if (self.completed and self.cached_trace_json != null) {
+            return self.cached_trace_json.?;
         }
 
-        self.completed = true;
-        const now = std.time.milliTimestamp();
-        const duration = if (self.request_start_ms == 0) 0 else @as(u64, @intCast(now - self.request_start_ms));
-
-        self.tracer.recordRequestEnd();
-        self.logDebug("request_end", &.{
-            slog.Attr.string("request_id", self.request_id),
-            slog.Attr.uint("status", outcome.status_code),
-            slog.Attr.string("outcome", outcome.outcome),
-            slog.Attr.uint("duration_ms", duration),
-            slog.Attr.uint("response_body_bytes", @as(u64, self.response_body_bytes)),
-            slog.Attr.string("response_content_type", self.response_content_type),
-            slog.Attr.bool("response_streaming", self.response_streaming),
-            slog.Attr.uint("request_bytes", @as(u64, self.request_bytes)),
-            slog.Attr.uint("request_content_length", @as(u64, self.request_content_length)),
-        });
-
-        self.emit(.{ .request_end = .{
-            .request_id = self.request_id,
-            .status_code = outcome.status_code,
-            .outcome = outcome.outcome,
-            .duration_ms = duration,
-            .error_ctx = outcome.error_ctx,
-            .response_content_type = self.response_content_type,
-            .response_body_bytes = self.response_body_bytes,
-            .response_streaming = self.response_streaming,
-            .request_content_length = self.request_content_length,
-            .request_bytes = self.request_bytes,
-        } });
+        self.finishNoJson(outcome);
 
         const trace_json = self.tracer.toJson(arena) catch {
             return "";
@@ -509,49 +565,71 @@ pub const Telemetry = struct {
     pub fn stepStart(self: *Telemetry, layer: StepLayer, name: []const u8) void {
         self.step_sequence += 1;
         const sequence = self.step_sequence;
-        const started_at = std.time.milliTimestamp();
-        self.step_stack.append(self.allocator, .{ .name = name, .layer = layer, .sequence = sequence, .started_at_ms = started_at }) catch return;
-
         self.tracer.recordStepStart(name);
-        self.logDebug("step_start", &.{
-            slog.Attr.string("request_id", self.request_id),
-            slog.Attr.string("step", name),
-            slog.Attr.string("layer", stepLayerName(layer)),
-            slog.Attr.uint("sequence", sequence),
-        });
 
-        self.emit(.{ .step_start = .{
-            .request_id = self.request_id,
-            .name = name,
-            .layer = layer,
-            .sequence = sequence,
-            .timestamp_ms = @as(u64, @intCast(started_at)),
-        } });
+        const has_sub = self.hasSubscribers();
+        const wants_log = self.wantsDebugLog();
+        if (!has_sub and !wants_log) return;
+
+        const started_at_ns = runtime_io.monotonicNs();
+        self.step_stack.append(self.allocator, .{ .name = name, .layer = layer, .sequence = sequence, .started_at_ns = started_at_ns }) catch return;
+
+        if (wants_log) {
+            self.logDebug("step_start", &.{
+                slog.Attr.string("request_id", self.request_id),
+                slog.Attr.string("step", name),
+                slog.Attr.string("layer", stepLayerName(layer)),
+                slog.Attr.uint("sequence", sequence),
+            });
+        }
+
+        if (has_sub) {
+            const started_at_ms = runtime_io.nowMs();
+            self.emit(.{ .step_start = .{
+                .request_id = self.request_id,
+                .name = name,
+                .layer = layer,
+                .sequence = sequence,
+                .timestamp_ms = @as(u64, @intCast(started_at_ms)),
+            } });
+        }
     }
 
     pub fn stepEnd(self: *Telemetry, layer: StepLayer, name: []const u8, outcome: []const u8) void {
-        const now = std.time.milliTimestamp();
-        const frame = self.popStepFrame(name, layer) orelse return;
-        const duration = if (frame.started_at_ms == 0) 0 else @as(u64, @intCast(now - frame.started_at_ms));
-
         self.tracer.recordStepEnd(name, outcome);
-        self.logDebug("step_end", &.{
-            slog.Attr.string("request_id", self.request_id),
-            slog.Attr.string("step", name),
-            slog.Attr.string("layer", stepLayerName(layer)),
-            slog.Attr.string("outcome", outcome),
-            slog.Attr.uint("sequence", frame.sequence),
-            slog.Attr.uint("duration_ms", duration),
-        });
 
-        self.emit(.{ .step_end = .{
-            .request_id = self.request_id,
-            .name = name,
-            .layer = layer,
-            .sequence = frame.sequence,
-            .outcome = outcome,
-            .duration_ms = duration,
-        } });
+        const has_sub = self.hasSubscribers();
+        const wants_log = self.wantsDebugLog();
+        if (!has_sub and !wants_log) return;
+
+        const now_ns = runtime_io.monotonicNs();
+        const frame = self.popStepFrame(name, layer) orelse return;
+        const duration_ns: u64 = if (frame.started_at_ns == 0 or now_ns <= frame.started_at_ns) 0 else @intCast(now_ns - frame.started_at_ns);
+        const duration_ms = duration_ns / std.time.ns_per_ms;
+
+        if (wants_log) {
+            self.logDebug("step_end", &.{
+                slog.Attr.string("request_id", self.request_id),
+                slog.Attr.string("step", name),
+                slog.Attr.string("layer", stepLayerName(layer)),
+                slog.Attr.string("outcome", outcome),
+                slog.Attr.uint("sequence", frame.sequence),
+                slog.Attr.uint("duration_ms", duration_ms),
+                slog.Attr.uint("duration_ns", duration_ns),
+            });
+        }
+
+        if (has_sub) {
+            self.emit(.{ .step_end = .{
+                .request_id = self.request_id,
+                .name = name,
+                .layer = layer,
+                .sequence = frame.sequence,
+                .outcome = outcome,
+                .duration_ms = duration_ms,
+                .duration_ns = duration_ns,
+            } });
+        }
     }
 
     pub const NeedSummary = struct {
@@ -599,26 +677,31 @@ pub const Telemetry = struct {
     pub fn needScheduled(self: *Telemetry, summary: NeedSummary) usize {
         self.need_sequence += 1;
         const sequence = self.need_sequence;
-        self.logDebug("need_scheduled", &.{
-            slog.Attr.string("request_id", self.request_id),
-            slog.Attr.uint("sequence", sequence),
-            slog.Attr.uint("effects", summary.effect_count),
-            slog.Attr.string("mode", @tagName(summary.mode)),
-            slog.Attr.string("join", @tagName(summary.join)),
-        });
-        self.emit(.{ .need_scheduled = .{
-            .request_id = self.request_id,
-            .sequence = sequence,
-            .effect_count = summary.effect_count,
-            .mode = summary.mode,
-            .join = summary.join,
-        } });
         self.tracer.recordNeedScheduled(
             sequence,
             summary.effect_count,
             @tagName(summary.mode),
             @tagName(summary.join),
         );
+        if (!self.hasSubscribers() and !self.wantsDebugLog()) return sequence;
+        if (self.wantsDebugLog()) {
+            self.logDebug("need_scheduled", &.{
+                slog.Attr.string("request_id", self.request_id),
+                slog.Attr.uint("sequence", sequence),
+                slog.Attr.uint("effects", summary.effect_count),
+                slog.Attr.string("mode", @tagName(summary.mode)),
+                slog.Attr.string("join", @tagName(summary.join)),
+            });
+        }
+        if (self.hasSubscribers()) {
+            self.emit(.{ .need_scheduled = .{
+                .request_id = self.request_id,
+                .sequence = sequence,
+                .effect_count = summary.effect_count,
+                .mode = summary.mode,
+                .join = summary.join,
+            } });
+        }
         return sequence;
     }
 
@@ -636,42 +719,52 @@ pub const Telemetry = struct {
     pub fn effectStart(self: *Telemetry, details: EffectStartDetails) usize {
         self.effect_sequence += 1;
         const sequence = self.effect_sequence;
-        const started_at = std.time.milliTimestamp();
+        self.tracer.recordEffectStart(details.kind);
+
+        const has_sub = self.hasSubscribers();
+        const wants_log = self.wantsDebugLog();
+        if (!has_sub and !wants_log) return sequence;
+
+        const started_at_ns = runtime_io.monotonicNs();
         self.effect_stack.append(self.allocator, .{
             .kind = details.kind,
             .sequence = sequence,
             .need_sequence = details.need_sequence,
             .token = details.token,
             .required = details.required,
-            .started_at_ms = started_at,
+            .started_at_ns = started_at_ns,
         }) catch return sequence;
 
-        self.tracer.recordEffectStart(details.kind);
-        self.logDebug("effect_start", &.{
-            slog.Attr.string("request_id", self.request_id),
-            slog.Attr.string("effect", details.kind),
-            slog.Attr.uint("sequence", sequence),
-            slog.Attr.uint("token", details.token),
-            slog.Attr.bool("required", details.required),
-            slog.Attr.string("target", details.target),
-            slog.Attr.string("mode", @tagName(details.mode)),
-            slog.Attr.string("join", @tagName(details.join)),
-            slog.Attr.uint("timeout_ms", details.timeout_ms),
-        });
+        if (wants_log) {
+            self.logDebug("effect_start", &.{
+                slog.Attr.string("request_id", self.request_id),
+                slog.Attr.string("effect", details.kind),
+                slog.Attr.uint("sequence", sequence),
+                slog.Attr.uint("token", details.token),
+                slog.Attr.bool("required", details.required),
+                slog.Attr.string("target", details.target),
+                slog.Attr.string("mode", @tagName(details.mode)),
+                slog.Attr.string("join", @tagName(details.join)),
+                slog.Attr.uint("timeout_ms", details.timeout_ms),
+            });
+        }
 
-        self.emit(.{ .effect_start = .{
-            .request_id = self.request_id,
-            .sequence = sequence,
-            .need_sequence = details.need_sequence,
-            .kind = details.kind,
-            .token = details.token,
-            .required = details.required,
-            .mode = details.mode,
-            .join = details.join,
-            .timeout_ms = details.timeout_ms,
-            .target = details.target,
-            .timestamp_ms = @as(u64, @intCast(started_at)),
-        } });
+        if (has_sub) {
+            const started_at_ms = runtime_io.nowMs();
+            self.emit(.{ .effect_start = .{
+                .request_id = self.request_id,
+                .sequence = sequence,
+                .need_sequence = details.need_sequence,
+                .kind = details.kind,
+                .token = details.token,
+                .required = details.required,
+                .mode = details.mode,
+                .join = details.join,
+                .timeout_ms = details.timeout_ms,
+                .target = details.target,
+                .timestamp_ms = @as(u64, @intCast(started_at_ms)),
+            } });
+        }
         return sequence;
     }
 
@@ -687,34 +780,46 @@ pub const Telemetry = struct {
     };
 
     pub fn effectEnd(self: *Telemetry, details: EffectEndDetails) void {
-        const now = std.time.milliTimestamp();
-        const frame = self.popEffectFrame(details.sequence, details.kind) orelse return;
-        const duration = if (frame.started_at_ms == 0) 0 else @as(u64, @intCast(now - frame.started_at_ms));
-
         self.tracer.recordEffectEnd(details.kind, details.success);
-        self.logDebug("effect_end", &.{
-            slog.Attr.string("request_id", self.request_id),
-            slog.Attr.string("effect", details.kind),
-            slog.Attr.uint("sequence", details.sequence),
-            slog.Attr.bool("required", details.required),
-            slog.Attr.bool("success", details.success),
-            slog.Attr.uint("duration_ms", duration),
-            slog.Attr.uint("token", details.token),
-            slog.Attr.uint("need_sequence", details.need_sequence),
-        });
 
-        self.emit(.{ .effect_end = .{
-            .request_id = self.request_id,
-            .sequence = details.sequence,
-            .need_sequence = details.need_sequence,
-            .kind = details.kind,
-            .token = details.token,
-            .required = details.required,
-            .success = details.success,
-            .duration_ms = duration,
-            .bytes_len = details.bytes_len,
-            .error_ctx = details.error_ctx,
-        } });
+        const has_sub = self.hasSubscribers();
+        const wants_log = self.wantsDebugLog();
+        if (!has_sub and !wants_log) return;
+
+        const now_ns = runtime_io.monotonicNs();
+        const frame = self.popEffectFrame(details.sequence, details.kind) orelse return;
+        const duration_ns: u64 = if (frame.started_at_ns == 0 or now_ns <= frame.started_at_ns) 0 else @intCast(now_ns - frame.started_at_ns);
+        const duration_ms = duration_ns / std.time.ns_per_ms;
+
+        if (wants_log) {
+            self.logDebug("effect_end", &.{
+                slog.Attr.string("request_id", self.request_id),
+                slog.Attr.string("effect", details.kind),
+                slog.Attr.uint("sequence", details.sequence),
+                slog.Attr.bool("required", details.required),
+                slog.Attr.bool("success", details.success),
+                slog.Attr.uint("duration_ms", duration_ms),
+                slog.Attr.uint("duration_ns", duration_ns),
+                slog.Attr.uint("token", details.token),
+                slog.Attr.uint("need_sequence", details.need_sequence),
+            });
+        }
+
+        if (has_sub) {
+            self.emit(.{ .effect_end = .{
+                .request_id = self.request_id,
+                .sequence = details.sequence,
+                .need_sequence = details.need_sequence,
+                .kind = details.kind,
+                .token = details.token,
+                .required = details.required,
+                .success = details.success,
+                .duration_ms = duration_ms,
+                .duration_ns = duration_ns,
+                .bytes_len = details.bytes_len,
+                .error_ctx = details.error_ctx,
+            } });
+        }
     }
 
     pub const EffectJobEnqueuedDetails = struct {
@@ -724,7 +829,7 @@ pub const Telemetry = struct {
     };
 
     pub fn effectJobEnqueued(self: *Telemetry, details: EffectJobEnqueuedDetails) void {
-        const timestamp_ms = std.time.milliTimestamp();
+        const timestamp_ms = runtime_io.nowMs();
         self.logDebug("effect_job_enqueued", &.{
             slog.Attr.string("request_id", self.request_id),
             slog.Attr.uint("need_sequence", details.need_sequence),
@@ -752,7 +857,7 @@ pub const Telemetry = struct {
     };
 
     pub fn effectJobStarted(self: *Telemetry, details: EffectJobStartedDetails) void {
-        const timestamp_ms = std.time.milliTimestamp();
+        const timestamp_ms = runtime_io.nowMs();
         self.logDebug("effect_job_started", &.{
             slog.Attr.string("request_id", self.request_id),
             slog.Attr.uint("need_sequence", details.need_sequence),
@@ -789,7 +894,7 @@ pub const Telemetry = struct {
     };
 
     pub fn effectJobCompleted(self: *Telemetry, details: EffectJobCompletedDetails) void {
-        const timestamp_ms = std.time.milliTimestamp();
+        const timestamp_ms = runtime_io.nowMs();
         self.logDebug("effect_job_completed", &.{
             slog.Attr.string("request_id", self.request_id),
             slog.Attr.uint("need_sequence", details.need_sequence),
@@ -827,7 +932,7 @@ pub const Telemetry = struct {
     };
 
     pub fn effectJobTaken(self: *Telemetry, details: EffectJobTakenDetails) void {
-        const timestamp_ms = std.time.milliTimestamp();
+        const timestamp_ms = runtime_io.nowMs();
         self.logDebug("effect_job_taken", &.{
             slog.Attr.string("request_id", self.request_id),
             slog.Attr.uint("need_sequence", details.need_sequence),
@@ -857,7 +962,7 @@ pub const Telemetry = struct {
     };
 
     pub fn effectJobParked(self: *Telemetry, details: EffectJobParkedDetails) void {
-        const timestamp_ms = std.time.milliTimestamp();
+        const timestamp_ms = runtime_io.nowMs();
         self.logDebug("effect_job_parked", &.{
             slog.Attr.string("request_id", self.request_id),
             slog.Attr.uint("need_sequence", details.need_sequence),
@@ -886,7 +991,7 @@ pub const Telemetry = struct {
     };
 
     pub fn effectJobResumed(self: *Telemetry, details: EffectJobResumedDetails) void {
-        const timestamp_ms = std.time.milliTimestamp();
+        const timestamp_ms = runtime_io.nowMs();
         self.logDebug("effect_job_resumed", &.{
             slog.Attr.string("request_id", self.request_id),
             slog.Attr.uint("need_sequence", details.need_sequence),
@@ -910,7 +1015,7 @@ pub const Telemetry = struct {
     };
 
     pub fn stepJobEnqueued(self: *Telemetry, details: StepJobEnqueuedDetails) void {
-        const timestamp_ms = std.time.milliTimestamp();
+        const timestamp_ms = runtime_io.nowMs();
         self.logDebug("step_job_enqueued", &.{
             slog.Attr.string("request_id", self.request_id),
             slog.Attr.uint("need_sequence", details.need_sequence),
@@ -937,7 +1042,7 @@ pub const Telemetry = struct {
     };
 
     pub fn stepJobStarted(self: *Telemetry, details: StepJobStartedDetails) void {
-        const timestamp_ms = std.time.milliTimestamp();
+        const timestamp_ms = runtime_io.nowMs();
         self.logDebug("step_job_started", &.{
             slog.Attr.string("request_id", self.request_id),
             slog.Attr.uint("need_sequence", details.need_sequence),
@@ -966,7 +1071,7 @@ pub const Telemetry = struct {
     };
 
     pub fn stepJobCompleted(self: *Telemetry, details: StepJobCompletedDetails) void {
-        const timestamp_ms = std.time.milliTimestamp();
+        const timestamp_ms = runtime_io.nowMs();
         self.logDebug("step_job_completed", &.{
             slog.Attr.string("request_id", self.request_id),
             slog.Attr.uint("need_sequence", details.need_sequence),
@@ -996,7 +1101,7 @@ pub const Telemetry = struct {
     };
 
     pub fn stepJobTaken(self: *Telemetry, details: StepJobTakenDetails) void {
-        const timestamp_ms = std.time.milliTimestamp();
+        const timestamp_ms = runtime_io.nowMs();
         self.logDebug("step_job_taken", &.{
             slog.Attr.string("request_id", self.request_id),
             slog.Attr.uint("need_sequence", details.need_sequence),
@@ -1026,7 +1131,7 @@ pub const Telemetry = struct {
     };
 
     pub fn stepJobParked(self: *Telemetry, details: StepJobParkedDetails) void {
-        const timestamp_ms = std.time.milliTimestamp();
+        const timestamp_ms = runtime_io.nowMs();
         self.logDebug("step_job_parked", &.{
             slog.Attr.string("request_id", self.request_id),
             slog.Attr.uint("need_sequence", details.need_sequence),
@@ -1055,7 +1160,7 @@ pub const Telemetry = struct {
     };
 
     pub fn stepJobResumed(self: *Telemetry, details: StepJobResumedDetails) void {
-        const timestamp_ms = std.time.milliTimestamp();
+        const timestamp_ms = runtime_io.nowMs();
         self.logDebug("step_job_resumed", &.{
             slog.Attr.string("request_id", self.request_id),
             slog.Attr.uint("need_sequence", details.need_sequence),
@@ -1073,7 +1178,7 @@ pub const Telemetry = struct {
     }
 
     pub fn stepWait(self: *Telemetry, need_sequence: usize) void {
-        const timestamp_ms = std.time.milliTimestamp();
+        const timestamp_ms = runtime_io.nowMs();
         self.logDebug("step_wait", &.{
             slog.Attr.string("request_id", self.request_id),
             slog.Attr.uint("need_sequence", need_sequence),
@@ -1132,7 +1237,7 @@ pub const Telemetry = struct {
     };
 
     pub fn computeBudgetRegistered(self: *Telemetry, details: ComputeBudgetRegisteredDetails) void {
-        const timestamp_ms = std.time.milliTimestamp();
+        const timestamp_ms = runtime_io.nowMs();
         self.logDebug("compute_budget_registered", &.{
             slog.Attr.string("request_id", self.request_id),
             slog.Attr.uint("token", details.token),
@@ -1159,7 +1264,7 @@ pub const Telemetry = struct {
     };
 
     pub fn computeBudgetExceeded(self: *Telemetry, details: ComputeBudgetExceededDetails) void {
-        const timestamp_ms = std.time.milliTimestamp();
+        const timestamp_ms = runtime_io.nowMs();
         self.logDebug("compute_budget_exceeded", &.{
             slog.Attr.string("request_id", self.request_id),
             slog.Attr.uint("token", details.token),
@@ -1185,7 +1290,7 @@ pub const Telemetry = struct {
     };
 
     pub fn computeBudgetYield(self: *Telemetry, details: ComputeBudgetYieldDetails) void {
-        const timestamp_ms = std.time.milliTimestamp();
+        const timestamp_ms = runtime_io.nowMs();
         self.logDebug("compute_budget_yield", &.{
             slog.Attr.string("request_id", self.request_id),
             slog.Attr.uint("token", details.token),
@@ -1243,7 +1348,7 @@ pub const Telemetry = struct {
     }
 
     fn logDebug(self: *Telemetry, msg: []const u8, attrs: []const slog.Attr) void {
-        if (!self.enable_logs) return;
+        if (!self.enable_logs or !slog.isEnabled(.Debug)) return;
         slog.debug(msg, attrs);
     }
 };

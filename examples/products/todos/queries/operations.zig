@@ -17,7 +17,7 @@ pub fn query_extract_id(ctx: *zerver.CtxBase) !zerver.Decision {
         return zerver.fail(domain.makeError(.InvalidInput, "Missing todo ID in path", "path"));
     };
 
-    try ctx.slotPutString(@intFromEnum(middleware.Slot.todo_id), todo_id);
+    try ctx.slotPutString(@backingInt(middleware.Slot.todo_id), todo_id);
     slog.infof("[query] Extracted ID: {s}", .{todo_id});
 
     return .Continue;
@@ -25,14 +25,14 @@ pub fn query_extract_id(ctx: *zerver.CtxBase) !zerver.Decision {
 
 /// Query: Load single todo from database
 pub fn query_get_todo(ctx: *zerver.CtxBase) !zerver.Decision {
-    const todo_id = ctx.slotGetString(@intFromEnum(middleware.Slot.todo_id)) orelse {
+    const todo_id = ctx.slotGetString(@backingInt(middleware.Slot.todo_id)) orelse {
         return zerver.fail(domain.makeError(.InvalidInput, "No todo ID", "context"));
     };
 
     // Simulate DB read latency
     const latency = domain.OperationLatency.read().random();
     slog.infof("[query_get_todo] Loading {s}... ({d}ms)", .{ todo_id, latency });
-    std.time.sleep(latency * 1_000_000);
+    zerver.runtime_io.sleepNs(latency * 1_000_000);
 
     // BTS: Real implementation would fetch from database
     // For MVP, return mock success
@@ -42,12 +42,12 @@ pub fn query_get_todo(ctx: *zerver.CtxBase) !zerver.Decision {
 
 /// Query: Scan all todos for user
 pub fn query_list_todos(ctx: *zerver.CtxBase) !zerver.Decision {
-    const user_id = ctx.slotGetString(@intFromEnum(middleware.Slot.user_id)) orelse "anonymous";
+    const user_id = ctx.slotGetString(@backingInt(middleware.Slot.user_id)) orelse "anonymous";
 
     // Simulate DB scan latency (slower than single read)
     const latency = domain.OperationLatency.scan().random();
     slog.infof("[query_list_todos] Scanning user '{s}'... ({d}ms)", .{ user_id, latency });
-    std.time.sleep(latency * 1_000_000);
+    zerver.runtime_io.sleepNs(latency * 1_000_000);
 
     slog.infof("[query_list_todos] ✓ Found 0 todos", .{});
     return .Continue;
@@ -64,7 +64,7 @@ pub fn render_list(_: *zerver.CtxBase) !zerver.Decision {
 
 /// Render: Output single todo as JSON
 pub fn render_item(ctx: *zerver.CtxBase) !zerver.Decision {
-    const todo_id = ctx.slotGetString(@intFromEnum(middleware.Slot.todo_id)) orelse "unknown";
+    const todo_id = ctx.slotGetString(@backingInt(middleware.Slot.todo_id)) orelse "unknown";
     slog.infof("[render] Rendering item {s}", .{todo_id});
     return zerver.done(.{
         .status = 200,

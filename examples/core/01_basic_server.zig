@@ -60,10 +60,9 @@ fn errorRenderer(_ctx: *zerver.CtxBase) anyerror!zerver.Decision {
     });
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    zerver.runtime_io.setGlobalIo(init.io);
+    const allocator = init.gpa;
 
     slog.infof("Server Example", .{});
     slog.infof("==============\n", .{});

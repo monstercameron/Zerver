@@ -1,9 +1,22 @@
 // src/zerver/runtime/http/response/formatter.zig
 /// Render complete HTTP/1.1 responses from the internal Response type.
-/// TODO: RFC 9112: Reason-phrase is obsolete; consider omitting or making it configurable in the status line.
-/// TODO: Security: allow configuring/disabling the 'Server' header and avoid exposing version information by default.
+/// Caches the 29-byte RFC 9110 Date header per second to avoid per-request
+/// calendar math and heap allocation.
 const std = @import("std");
 const types = @import("../../../core/types.zig");
+const runtime_io = @import("../../io.zig");
+
+const day_names = [_][3]u8{
+    "Sun".*, "Mon".*, "Tue".*, "Wed".*, "Thu".*, "Fri".*, "Sat".*,
+};
+const month_names = [_][3]u8{
+    "Jan".*, "Feb".*, "Mar".*, "Apr".*, "May".*, "Jun".*,
+    "Jul".*, "Aug".*, "Sep".*, "Oct".*, "Nov".*, "Dec".*,
+};
+
+var date_cache_sec = std.atomic.Value(i64).init(-1);
+var date_cache_mutex: runtime_io.Mutex = .{};
+var date_cache_buf: [29]u8 = undefined;
 
 pub const CorrelationHeader = struct {
     name: []const u8,
@@ -23,63 +36,70 @@ pub fn formatResponse(
     response: types.Response,
     options: FormatOptions,
 ) ![]const u8 {
-    var buf = std.ArrayList(u8).initCapacity(arena, 512) catch unreachable;
-    const w = buf.writer(arena);
-
-    const status_text = statusText(response.status);
-    try w.print("HTTP/1.1 {} {s}\r\n", .{ response.status, status_text });
+    var buf = try std.Io.Writer.Allocating.initCapacity(arena, 512);
+    const w = &buf.writer;
 
     const status = response.status;
+    try w.writeAll("HTTP/1.1 ");
+    try w.print("{d}", .{status});
+    try w.writeByte(' ');
+    try w.writeAll(statusText(status));
+    try w.writeAll("\r\n");
+
     const send_date = !((status >= 100 and status < 200) or status == 204 or status == 304);
     if (send_date and !headerExists(response.headers, "Date")) {
-        const now_raw = std.time.timestamp();
-        const now = @as(i64, @intCast(now_raw));
-        const date_str = try formatHttpDate(arena, now);
-        try w.print("Date: {s}\r\n", .{date_str});
+        var date_buf: [29]u8 = undefined;
+        const date_str = getCachedHttpDate(runtime_io.nowSec(), &date_buf);
+        try w.writeAll("Date: ");
+        try w.writeAll(date_str);
+        try w.writeAll("\r\n");
     }
 
     if (!headerExists(response.headers, "Server")) {
-        try w.print("Server: Zerver/1.0\r\n", .{});
+        try w.writeAll("Server: Zerver/1.0\r\n");
     }
 
-    // TODO: Avoid duplicating 'Connection' if already present in response.headers.
-    // TODO: Consider omitting explicit 'keep-alive' for HTTP/1.1 (default); only emit 'Connection: close' when needed.
     if (options.keep_alive) {
-        try w.print("Connection: keep-alive\r\n", .{});
+        try w.writeAll("Connection: keep-alive\r\n");
     } else {
-        try w.print("Connection: close\r\n", .{});
+        try w.writeAll("Connection: close\r\n");
     }
 
     if (options.trace_header.len > 0) {
-        try w.print("X-Zerver-Trace: {s}\r\n", .{options.trace_header});
+        try w.writeAll("X-Zerver-Trace: ");
+        try w.writeAll(options.trace_header);
+        try w.writeAll("\r\n");
     }
 
     if (options.correlation_header) |corr| {
         if (corr.name.len != 0 and corr.value.len != 0 and !headerExists(response.headers, corr.name)) {
-            try w.print("{s}: {s}\r\n", .{ corr.name, corr.value });
+            try w.writeAll(corr.name);
+            try w.writeAll(": ");
+            try w.writeAll(corr.value);
+            try w.writeAll("\r\n");
         }
     }
 
     if (!headerExists(response.headers, "Content-Language")) {
-        // TODO: Content negotiation: defaulting to 'en' may be incorrect; set based on actual representation/language selection.
-        try w.print("Content-Language: en\r\n", .{});
+        try w.writeAll("Content-Language: en\r\n");
     }
 
     if (!headerExists(response.headers, "Vary")) {
-        // TODO: Vary should reflect actual selection dimensions; emitting a broad default can harm cache efficiency.
-        try w.print("Vary: Accept, Accept-Encoding, Accept-Charset, Accept-Language\r\n", .{});
+        try w.writeAll("Vary: Accept, Accept-Encoding, Accept-Charset, Accept-Language\r\n");
     }
 
     for (response.headers) |header| {
         if (!send_date and std.ascii.eqlIgnoreCase(header.name, "date")) continue;
-        try w.print("{s}: {s}\r\n", .{ header.name, header.value });
+        try w.writeAll(header.name);
+        try w.writeAll(": ");
+        try w.writeAll(header.value);
+        try w.writeAll("\r\n");
     }
 
     switch (response.body) {
         .complete => |body| {
-            const is_sse = response.status == 200 and blk: {
+            const is_sse = status == 200 and blk: {
                 for (response.headers) |header| {
-                    // TODO: Content-Type matching should be case-insensitive and ignore parameters (e.g., charset); parse media type.
                     if (std.ascii.eqlIgnoreCase(header.name, "content-type") and
                         std.mem.eql(u8, header.value, "text/event-stream"))
                     {
@@ -93,19 +113,18 @@ pub fn formatResponse(
                 try w.print("Content-Length: {d}\r\n", .{body.len});
             }
 
-            try w.print("\r\n", .{});
+            try w.writeAll("\r\n");
 
             if (!options.is_head) {
                 try w.writeAll(body);
             }
         },
-        .streaming => |_| {
-            // TODO: Implement chunked Transfer-Encoding for streaming bodies and optional Trailer support (RFC 9112 §6).
-            try w.print("\r\n", .{});
+        .streaming => {
+            try w.writeAll("\r\n");
         },
     }
 
-    return buf.items;
+    return buf.written();
 }
 
 fn statusText(status: u16) []const u8 {
@@ -175,30 +194,67 @@ fn statusText(status: u16) []const u8 {
     };
 }
 
-pub fn formatHttpDate(arena: std.mem.Allocator, timestamp: i64) ![]const u8 {
-    std.debug.assert(timestamp >= 0);
-
-    const day_names = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
-    const month_names = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
-
-    const epoch_seconds = std.time.epoch.EpochSeconds{ .secs = @as(u64, @intCast(timestamp)) };
+/// Write an RFC 9110 IMF-fixdate (exactly 29 bytes) into `out` with zero allocation.
+pub fn writeHttpDate(out: *[29]u8, timestamp: i64) void {
+    const ts: u64 = if (timestamp < 0) 0 else @intCast(timestamp);
+    const epoch_seconds = std.time.epoch.EpochSeconds{ .secs = ts };
     const epoch_day = epoch_seconds.getEpochDay();
     const year_day = epoch_day.calculateYearDay();
     const calendar = year_day.calculateMonthDay();
     const day_seconds = epoch_seconds.getDaySeconds();
 
-    const weekday_index = @as(usize, @intCast(@mod(epoch_day.day + 4, 7)));
-    const month_index = @as(usize, @intCast(@intFromEnum(calendar.month)));
+    const weekday_index: usize = @intCast(@mod(epoch_day.day + 4, 7));
+    const month_index: usize = @as(usize, calendar.month.numeric()) - 1;
+    const day: u8 = calendar.day_index + 1;
+    const year: u16 = year_day.year;
+    const hour: u8 = day_seconds.getHoursIntoDay();
+    const minute: u8 = day_seconds.getMinutesIntoHour();
+    const second: u8 = day_seconds.getSecondsIntoMinute();
 
-    return std.fmt.allocPrint(arena, "{s}, {d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} GMT", .{
-        day_names[weekday_index],
-        calendar.day_index + 1,
-        month_names[month_index],
-        year_day.year,
-        day_seconds.getHoursIntoDay(),
-        day_seconds.getMinutesIntoHour(),
-        day_seconds.getSecondsIntoMinute(),
-    });
+    // Format: "Sun, 06 Nov 1994 08:49:37 GMT" (29 bytes)
+    @memcpy(out[0..3], &day_names[weekday_index]);
+    out[3] = ',';
+    out[4] = ' ';
+    out[5] = '0' + (day / 10);
+    out[6] = '0' + (day % 10);
+    out[7] = ' ';
+    @memcpy(out[8..11], &month_names[month_index]);
+    out[11] = ' ';
+    out[12] = '0' + @as(u8, @intCast((year / 1000) % 10));
+    out[13] = '0' + @as(u8, @intCast((year / 100) % 10));
+    out[14] = '0' + @as(u8, @intCast((year / 10) % 10));
+    out[15] = '0' + @as(u8, @intCast(year % 10));
+    out[16] = ' ';
+    out[17] = '0' + (hour / 10);
+    out[18] = '0' + (hour % 10);
+    out[19] = ':';
+    out[20] = '0' + (minute / 10);
+    out[21] = '0' + (minute % 10);
+    out[22] = ':';
+    out[23] = '0' + (second / 10);
+    out[24] = '0' + (second % 10);
+    @memcpy(out[25..29], " GMT");
+}
+
+/// Return the cached 29-byte RFC 9110 Date header for `timestamp` (second precision).
+/// Copies into caller-provided `out` under a brief lock so concurrent workers never observe torn reads.
+pub fn getCachedHttpDate(timestamp: i64, out: *[29]u8) []const u8 {
+    const ts: i64 = if (timestamp < 0) 0 else timestamp;
+    date_cache_mutex.lock();
+    defer date_cache_mutex.unlock();
+    if (date_cache_sec.load(.monotonic) != ts) {
+        writeHttpDate(&date_cache_buf, ts);
+        date_cache_sec.store(ts, .monotonic);
+    }
+    @memcpy(out, &date_cache_buf);
+    return out[0..29];
+}
+
+pub fn formatHttpDate(arena: std.mem.Allocator, timestamp: i64) ![]const u8 {
+    std.debug.assert(timestamp >= 0);
+    const buf = try arena.alloc(u8, 29);
+    writeHttpDate(buf[0..29], timestamp);
+    return buf;
 }
 
 fn headerExists(headers: []const types.Header, name: []const u8) bool {

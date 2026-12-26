@@ -35,21 +35,8 @@ pub const StepContext = extern struct {
     server: *const ServerAdapter,
 };
 
-/// Server adapter with optional slot-effect support
-pub const ServerAdapter = extern struct {
-    router: *anyopaque,
-    runtime_resources: *anyopaque,
-    addRoute: *const fn (*anyopaque, c_int, [*c]const u8, usize, *const fn (*anyopaque, *anyopaque) callconv(.c) c_int) callconv(.c) c_int,
-    setStatus: *const fn (*anyopaque, c_int) callconv(.c) void,
-    setHeader: *const fn (*anyopaque, [*c]const u8, usize, [*c]const u8, usize) callconv(.c) c_int,
-    setBody: *const fn (*anyopaque, [*c]const u8, usize) callconv(.c) c_int,
-
-    // Optional slot-effect support (can be null for legacy step-based handlers)
-    createSlotContext: ?*const fn (*anyopaque, [*c]const u8, usize) callconv(.c) ?*anyopaque,
-    destroySlotContext: ?*const fn (*anyopaque) callconv(.c) void,
-    executeEffect: ?*const fn (*anyopaque, *anyopaque, *anyopaque) callconv(.c) c_int,
-    traceEvent: ?*const fn (*anyopaque, *anyopaque) callconv(.c) void,
-};
+/// Canonical 7-field ServerAdapter from zerver.dll_abi
+pub const ServerAdapter = zerver.dll_abi.ServerAdapter;
 
 /// A step function exported by a DLL
 /// Takes a StepContext and returns a StepResult
@@ -76,7 +63,7 @@ pub const Pipeline = struct {
     /// Returns true if pipeline completed successfully
     pub fn execute(self: Pipeline, ctx: *StepContext) bool {
         for (self.steps) |step| {
-            const result: StepResult = @enumFromInt(step(ctx));
+            const result: StepResult = @fromBackingInt(step(ctx));
 
 
             switch (result) {
@@ -98,16 +85,16 @@ pub const PipelineBuilder = struct {
     pub fn init(allocator: std.mem.Allocator) PipelineBuilder {
         return .{
             .allocator = allocator,
-            .steps = std.ArrayList(StepFn).init(allocator),
+            .steps = .empty,
         };
     }
 
     pub fn deinit(self: *PipelineBuilder) void {
-        self.steps.deinit();
+        self.steps.deinit(self.allocator);
     }
 
     pub fn addStep(self: *PipelineBuilder, step: StepFn) !void {
-        try self.steps.append(step);
+        try self.steps.append(self.allocator, step);
     }
 
     pub fn build(self: *PipelineBuilder) !Pipeline {
@@ -125,14 +112,14 @@ test "Pipeline - basic execution" {
     // Mock step that continues
     const continueStep = struct {
         fn step(_: *StepContext) callconv(.c) c_int {
-            return @intFromEnum(StepResult.Continue);
+            return @backingInt(StepResult.Continue);
         }
     }.step;
 
     // Mock step that completes
     const completeStep = struct {
         fn step(_: *StepContext) callconv(.c) c_int {
-            return @intFromEnum(StepResult.Complete);
+            return @backingInt(StepResult.Complete);
         }
     }.step;
 

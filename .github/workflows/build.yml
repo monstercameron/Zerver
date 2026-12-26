@@ -7,7 +7,7 @@ on:
     branches: [ main ]
 
 env:
-  ZIG_VERSION: "0.15.2"
+  ZIG_VERSION: "0.17.1"
 
 concurrency:
   group: zig-ci-${{ github.ref }}
@@ -18,8 +18,12 @@ permissions:
 
 jobs:
   build:
-    name: build (windows-latest)
-    runs-on: windows-latest
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
 
     steps:
       - name: Checkout (with submodules)
@@ -28,20 +32,13 @@ jobs:
           submodules: true
           fetch-depth: 1
 
-      # --- Primary installer (stable 0.15.2) ---
+      # --- Primary installer ---
       - name: Install Zig (primary)
         id: setup_zig_primary
         uses: goto-bus-stop/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
         continue-on-error: true
-
-      - name: Verify Zig (primary)
-        if: steps.setup_zig_primary.outcome == 'success'
-        shell: pwsh
-        run: |
-          zig version
-          zig env
 
       # --- Fallback installer (mlugg) ---
       - name: Install Zig (fallback)
@@ -52,59 +49,12 @@ jobs:
           version: ${{ env.ZIG_VERSION }}
         continue-on-error: true
 
-      - name: Verify Zig (fallback)
-        if: steps.setup_zig_primary.outcome != 'success' && steps.setup_zig_fallback.outcome == 'success'
-        shell: pwsh
-        run: |
-          zig version
-          zig env
-
-      # --- Final fallback: manual download (official mirrors) ---
-      - name: Manual install (Windows)
-        if: runner.os == 'Windows' && steps.setup_zig_primary.outcome != 'success' && steps.setup_zig_fallback.outcome != 'success'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $zip = "zig-windows-x86_64-${env:ZIG_VERSION}.zip"
-          $urls = @(
-            "https://github.com/ziglang/zig/releases/download/${env:ZIG_VERSION}/$zip",
-            "https://ziglang.org/builds/$zip"
-          )
-          $ok = $false
-          foreach ($u in $urls) {
-            try {
-              Write-Host "Downloading $u"
-              Invoke-WebRequest -Uri $u -OutFile zig.zip -UseBasicParsing
-              $ok = $true; break
-            } catch { Start-Sleep -Seconds 2 }
-          }
-          if (-not $ok) { throw "Failed to download Zig $($env:ZIG_VERSION) from official mirrors." }
-
-          Expand-Archive -Path zig.zip -DestinationPath zigdl -Force
-          $dir = Get-ChildItem zigdl | Select-Object -First 1
-          "$($dir.FullName)" | Out-File -FilePath $env:GITHUB_PATH -Append
-
-          & "$($dir.FullName)\zig.exe" version
-          & "$($dir.FullName)\zig.exe" env
-
-      # --- Ensure no zig/master in PATH (don’t fail if zig missing) ---
-      - name: Scrub any zig\\master from PATH
-        shell: pwsh
-        run: |
-          $parts = $env:PATH -split ';' | Where-Object { $_ -and ($_ -notmatch '\\zig\\master\\') }
-          $env:PATH = ($parts -join ';')
-          $cmd = Get-Command zig -ErrorAction SilentlyContinue
-          if ($cmd) {
-            Write-Host "zig path: $($cmd.Source)"
-          } else {
-            Write-Host "zig not yet on PATH (will be validated next step)"
-          }
-
-      # --- Final verification (must pass) ---
+      # --- Verify Zig ---
       - name: Confirm Zig is available
         shell: pwsh
         run: |
           $cmd = Get-Command zig -ErrorAction Stop
+          Write-Host "zig path: $($cmd.Source)"
           zig version
           zig env
 
@@ -117,11 +67,11 @@ jobs:
         shell: pwsh
         run: zig build -Doptimize=ReleaseSafe
 
-      - name: Upload executable
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: zerver-example-windows
-          path: zig-out/bin/zerver_example.exe
+          name: zerver-${{ matrix.os }}
+          path: zig-out/bin/*
           if-no-files-found: error
 
   release:
@@ -167,11 +117,12 @@ jobs:
             echo "bumped=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Download executable artifact
+      - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
-          name: zerver-example-windows
+          pattern: zerver-*
           path: ./release_assets
+          merge-multiple: true
 
       - name: Create Release
         uses: softprops/action-gh-release@v1

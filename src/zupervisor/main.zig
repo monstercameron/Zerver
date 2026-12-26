@@ -7,6 +7,7 @@
 const std = @import("std");
 const zerver = @import("zerver");
 const slog = zerver.slog;
+const runtime_io = zerver.runtime_io;
 const ipc_server = @import("ipc_server.zig");
 const ipc_types = zerver.ipc_types;
 const AtomicRouter = zerver.AtomicRouter;
@@ -16,15 +17,11 @@ const VersionManager = zerver.dll_version.VersionManager;
 const FileWatcher = zerver.file_watcher.FileWatcher;
 const types = zerver.types;
 
-// Slot-effect pipeline system
-const slot_effect = @import("slot_effect.zig");
+// Slot-effect pipeline system (canonical `zerver` engine)
 const slot_effect_dll = @import("slot_effect_dll.zig");
-const slot_effect_executor = @import("slot_effect_executor.zig");
 const route_registry = @import("route_registry.zig");
 const http_slot_adapter = @import("http_slot_adapter.zig");
-const effect_executors = @import("effect_executors.zig");
 
-const DEFAULT_IPC_SOCKET = "/tmp/zerver.sock";
 const DEFAULT_FEATURE_DIR = "zig-out/lib"; // Watch compiled DLLs, not source
 const DEFAULT_WATCH_INTERVAL_MS = 1000;
 
@@ -47,7 +44,7 @@ const RouteKey = struct {
 
 /// DLL route handler
 const DLLHandler = struct {
-    func: *const fn (*anyopaque, *anyopaque) callconv(.c) c_int,
+    func: zerver.dll_abi.HandlerFn,
     dll_version: *DLL,
 };
 
@@ -118,27 +115,19 @@ const RequestContext = struct {
     atomic_router: *AtomicRouter,
     version_manager: *VersionManager,
     dll_router: DLLRouter,
-    dll_router_mutex: std.Thread.Mutex,
+    dll_router_mutex: runtime_io.Mutex,
     // Slot-effect pipeline system
     slot_effect_adapter: ?*http_slot_adapter.HttpSlotAdapter,
 };
 
 var g_context: ?*RequestContext = null;
 
-/// ServerAdapter for DLL route registration
-const ServerAdapter = extern struct {
-    router: *anyopaque,
-    runtime_resources: *anyopaque,
-    addRoute: *const fn (
-        router: *anyopaque,
-        method: c_int,
-        path_ptr: [*c]const u8,
-        path_len: usize,
-        handler: *const fn (*anyopaque, *anyopaque) callconv(.c) c_int,
-    ) callconv(.c) c_int,
-    setStatus: *const fn (*anyopaque, c_int) callconv(.c) void,
-    setHeader: *const fn (*anyopaque, [*c]const u8, usize, [*c]const u8, usize) callconv(.c) c_int,
-    setBody: *const fn (*anyopaque, [*c]const u8, usize) callconv(.c) c_int,
+/// Canonical 7-field ServerAdapter from src/zerver/ipc/dll_abi.zig
+const ServerAdapter = zerver.dll_abi.ServerAdapter;
+
+/// Request context passed opaquely to DLL handlers (backs dllGetPath)
+const DllRequestContext = struct {
+    path: []const u8,
 };
 
 /// Temporary router builder for DLL initialization
@@ -150,7 +139,7 @@ const RouterBuilder = struct {
     const Route = struct {
         method: types.Method,
         path: []const u8,
-        handler: *const fn (*anyopaque, *anyopaque) callconv(.c) c_int,
+        handler: zerver.dll_abi.HandlerFn,
     };
 
     fn init(allocator: std.mem.Allocator, reg_ctx: *RouteRegistrationContext) !RouterBuilder {
@@ -205,14 +194,15 @@ fn dllAddRoute(
     method: c_int,
     path_ptr: [*c]const u8,
     path_len: usize,
-    handler: *const fn (*anyopaque, *anyopaque) callconv(.c) c_int,
+    handler: zerver.dll_abi.HandlerFn,
 ) callconv(.c) c_int {
     const builder = @as(*RouterBuilder, @ptrCast(@alignCast(router)));
 
     const path_slice = path_ptr[0..path_len];
     const path_copy = builder.allocator.dupe(u8, path_slice) catch return 1;
 
-    const method_enum: types.Method = @enumFromInt(method);
+    const abi_method: zerver.dll_abi.Method = @fromBackingInt(method);
+    const method_enum = convertAbiMethod(abi_method);
 
     // Add to temporary route list for tracking
     builder.routes.append(builder.allocator, .{
@@ -240,8 +230,7 @@ fn dllAddRoute(
 
     // Also register to slot-effect adapter if available
     if (reg_ctx.slot_effect_adapter) |adapter| {
-        const http_method: route_registry.HttpMethod = @enumFromInt(method);
-        adapter.registry.registerStepRoute(http_method, path_slice, handler) catch {
+        adapter.registry.registerStepRoute(abi_method, path_slice, handler) catch {
             return 1;
         };
     }
@@ -287,13 +276,13 @@ const ResponseBuilder = struct {
 };
 
 /// Callbacks for DLL handlers to build responses
-fn dllSetStatus(response: *anyopaque, status: c_int) callconv(.c) void {
+fn dllSetStatus(response: *zerver.dll_abi.ResponseBuilder, status: c_int) callconv(.c) void {
     const builder = @as(*ResponseBuilder, @ptrCast(@alignCast(response)));
     builder.status = @intCast(status);
 }
 
 fn dllSetHeader(
-    response: *anyopaque,
+    response: *zerver.dll_abi.ResponseBuilder,
     name_ptr: [*c]const u8,
     name_len: usize,
     value_ptr: [*c]const u8,
@@ -323,7 +312,7 @@ fn dllSetHeader(
 }
 
 fn dllSetBody(
-    response: *anyopaque,
+    response: *zerver.dll_abi.ResponseBuilder,
     body_ptr: [*c]const u8,
     body_len: usize,
 ) callconv(.c) c_int {
@@ -333,6 +322,20 @@ fn dllSetBody(
     builder.body.appendSlice(builder.allocator, body_slice) catch return 1;
 
     return 0;
+}
+
+fn dllGetPath(
+    request: *zerver.dll_abi.RequestContext,
+    path_buf: [*c]u8,
+    path_buf_len: usize,
+) callconv(.c) c_int {
+    if (path_buf == null or path_buf_len == 0) return -1;
+    const req_ctx = @as(*const DllRequestContext, @ptrCast(@alignCast(request)));
+    const copy_len = @min(req_ctx.path.len, path_buf_len);
+    if (copy_len > 0) {
+        @memcpy(path_buf[0..copy_len], req_ctx.path[0..copy_len]);
+    }
+    return @intCast(copy_len);
 }
 
 /// Global server adapter used by all DLL handlers
@@ -346,27 +349,27 @@ var g_server_adapter = ServerAdapter{
     .setStatus = &dllSetStatus,
     .setHeader = &dllSetHeader,
     .setBody = &dllSetBody,
+    .getPath = &dllGetPath,
 };
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    runtime_io.setGlobalIo(init.io);
+    const allocator = init.gpa;
 
-    const socket_path = try getSocketPath(allocator);
+    const socket_path = try getSocketPath(allocator, init.environ_map);
     defer allocator.free(socket_path);
 
-    const feature_dir_relative = try getFeatureDir(allocator);
+    const feature_dir_relative = try getFeatureDir(allocator, init.environ_map);
     defer allocator.free(feature_dir_relative);
 
     // Convert to absolute path for FileWatcher
-    const cwd = try std.fs.cwd().realpathAlloc(allocator, ".");
+    const cwd = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", allocator);
     defer allocator.free(cwd);
     const feature_dir = try std.fs.path.join(allocator, &.{ cwd, feature_dir_relative });
     defer allocator.free(feature_dir);
 
     slog.info("Zupervisor starting", &.{
-        slog.Attr.string("ipc_socket", socket_path),
+        slog.Attr.string("ipc_addr", socket_path),
         slog.Attr.string("feature_dir", feature_dir),
     });
 
@@ -387,12 +390,12 @@ pub fn main() !void {
     var dll_router = try DLLRouter.init(allocator);
     defer dll_router.deinit();
 
-    // Initialize slot-effect pipeline system
-    const db_path = "zerver.db"; // TODO: Make configurable via env var
+    // Initialize slot-effect pipeline system in place (no dangling bridge pointer)
+    const db_path = init.environ_map.get("ZERVER_DB_PATH") orelse "zerver.db";
     var slot_adapter = try allocator.create(http_slot_adapter.HttpSlotAdapter);
     defer allocator.destroy(slot_adapter);
 
-    slot_adapter.* = try http_slot_adapter.HttpSlotAdapter.init(allocator, db_path);
+    try slot_adapter.initInPlace(allocator, db_path);
     defer slot_adapter.deinit();
 
     slog.info("Slot-effect pipeline initialized", &.{
@@ -446,7 +449,7 @@ pub fn main() !void {
 const RouteRegistrationContext = struct {
     dll: *DLL,
     dll_router: *DLLRouter,
-    dll_router_mutex: *std.Thread.Mutex,
+    dll_router_mutex: *runtime_io.Mutex,
     slot_effect_adapter: ?*http_slot_adapter.HttpSlotAdapter,
 };
 
@@ -457,20 +460,21 @@ fn loadInitialDLLs(
     atomic_router: *AtomicRouter,
     version_manager: *VersionManager,
     dll_router: *DLLRouter,
-    dll_router_mutex: *std.Thread.Mutex,
+    dll_router_mutex: *runtime_io.Mutex,
     slot_effect_adapter: ?*http_slot_adapter.HttpSlotAdapter,
 ) !void {
     _ = atomic_router;
+    const io = runtime_io.io();
 
     slog.info("Loading initial DLLs", &.{
         slog.Attr.string("directory", feature_dir),
     });
 
-    var dir = try std.fs.openDirAbsolute(feature_dir, .{ .iterate = true });
-    defer dir.close();
+    var dir = try std.Io.Dir.openDirAbsolute(io, feature_dir, .{ .iterate = true });
+    defer dir.close(io);
 
     var iter = dir.iterate();
-    while (try iter.next()) |entry| {
+    while (try iter.next(io)) |entry| {
         if (entry.kind != .file) continue;
 
         // Check if it's a DLL file
@@ -481,7 +485,7 @@ fn loadInitialDLLs(
         if (!is_dll) continue;
 
         // Build full path
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const full_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ feature_dir, entry.name });
 
         slog.info("Loading DLL", &.{
@@ -581,13 +585,13 @@ fn handleIPCRequest(
     allocator: std.mem.Allocator,
     request: *const ipc_types.IPCRequest,
 ) !ipc_types.IPCResponse {
-    const start_time = std.time.nanoTimestamp();
+    const start_time = runtime_io.nowNs();
 
     const context = g_context orelse return error.ContextNotInitialized;
 
     slog.debug("Handling IPC request", &.{
         slog.Attr.string("path", request.path),
-        slog.Attr.int("method", @intFromEnum(request.method)),
+        slog.Attr.int("method", @backingInt(request.method)),
     });
 
     // Convert IPC method to internal method
@@ -611,22 +615,30 @@ fn handleIPCRequest(
         };
 
         // Try to handle via slot-effect pipeline
-        if (adapter.handleRequest(http_request)) |http_response| {
+        if (adapter.handleRequest(http_request)) |http_response_val| {
+            var http_response = http_response_val;
+            defer http_response.deinit(allocator);
+
             // Convert HttpResponse to IPCResponse
             const ipc_headers = try allocator.alloc(ipc_types.Header, http_response.headers.len);
+            var built: usize = 0;
+            errdefer {
+                for (ipc_headers[0..built]) |h| {
+                    allocator.free(h.name);
+                    allocator.free(h.value);
+                }
+                allocator.free(ipc_headers);
+            }
             for (http_response.headers, 0..) |h, i| {
-                ipc_headers[i] = .{
-                    .name = try allocator.dupe(u8, h.name),
-                    .value = try allocator.dupe(u8, h.value),
-                };
+                const name = try allocator.dupe(u8, h.name);
+                errdefer allocator.free(name);
+                const value = try allocator.dupe(u8, h.value);
+                ipc_headers[i] = .{ .name = name, .value = value };
+                built += 1;
             }
 
             const body_copy = try allocator.dupe(u8, http_response.body);
-            const duration_us: u64 = @intCast(@divTrunc(std.time.nanoTimestamp() - start_time, 1000));
-
-            // Free the original HttpResponse (it allocated its own memory)
-            allocator.free(http_response.headers);
-            allocator.free(http_response.body);
+            const duration_us: u64 = @intCast(@divTrunc(runtime_io.nowNs() - start_time, 1000));
 
             return .{
                 .request_id = request.request_id,
@@ -662,11 +674,10 @@ fn handleIPCRequest(
     var response_builder = try ResponseBuilder.init(allocator);
     defer response_builder.deinit();
 
-    // Create request context placeholder
-    var request_context: u8 = 0; // TODO: Build real request context
+    // Create request context supporting dllGetPath
+    var request_context = DllRequestContext{ .path = request.path };
 
     // Call the DLL handler with (request, response)
-    // The handler will use g_server (stored during init) to call response-building callbacks
     const handler_result = dll_handler.?.func(@ptrCast(&request_context), @ptrCast(&response_builder));
     if (handler_result != 0) {
         slog.err("DLL handler failed", &.{
@@ -694,7 +705,7 @@ fn hotReloadLoop(
     const context = g_context orelse return error.ContextNotInitialized;
 
     while (true) {
-        std.Thread.sleep(DEFAULT_WATCH_INTERVAL_MS * std.time.ns_per_ms);
+        runtime_io.sleepMs(DEFAULT_WATCH_INTERVAL_MS);
 
         // Check for file changes
         const changed_file = file_watcher.poll() catch |err| {
@@ -712,7 +723,7 @@ fn hotReloadLoop(
             });
 
             // Build full path
-            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+            var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const full_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ feature_dir, filename }) catch {
                 slog.err("Path too long", &.{
                     slog.Attr.string("file", filename),
@@ -800,6 +811,18 @@ fn hotReloadLoop(
     }
 }
 
+fn convertAbiMethod(abi_method: zerver.dll_abi.Method) types.Method {
+    return switch (abi_method) {
+        .GET => .GET,
+        .POST => .POST,
+        .PUT => .PUT,
+        .PATCH => .PATCH,
+        .DELETE => .DELETE,
+        .HEAD => .HEAD,
+        .OPTIONS => .OPTIONS,
+    };
+}
+
 fn convertMethod(ipc_method: ipc_types.HttpMethod) types.Method {
     return switch (ipc_method) {
         .GET => .GET,
@@ -824,7 +847,7 @@ fn build404Response(
         .value = try allocator.dupe(u8, "text/plain"),
     };
 
-    const duration_us: u64 = @intCast(@divTrunc(std.time.nanoTimestamp() - start_time, 1000));
+    const duration_us: u64 = @intCast(@divTrunc(runtime_io.nowNs() - start_time, 1000));
 
     return .{
         .request_id = request_id,
@@ -847,7 +870,7 @@ fn buildSuccessResponse(
         .value = try allocator.dupe(u8, "application/json"),
     };
 
-    const duration_us: u64 = @intCast(@divTrunc(std.time.nanoTimestamp() - start_time, 1000));
+    const duration_us: u64 = @intCast(@divTrunc(runtime_io.nowNs() - start_time, 1000));
 
     return .{
         .request_id = request_id,
@@ -876,7 +899,7 @@ fn buildDLLResponse(
     // Copy body
     const body = try allocator.dupe(u8, builder.body.items);
 
-    const duration_us: u64 = @intCast(@divTrunc(std.time.nanoTimestamp() - start_time, 1000));
+    const duration_us: u64 = @intCast(@divTrunc(runtime_io.nowNs() - start_time, 1000));
 
     return .{
         .request_id = request_id,
@@ -887,15 +910,18 @@ fn buildDLLResponse(
     };
 }
 
-fn getSocketPath(allocator: std.mem.Allocator) ![]const u8 {
-    if (std.posix.getenv("ZERVER_IPC_SOCKET")) |path| {
+fn getSocketPath(allocator: std.mem.Allocator, environ_map: *std.process.Environ.Map) ![]const u8 {
+    if (environ_map.get("ZERVER_IPC_ADDR")) |addr| {
+        return try allocator.dupe(u8, addr);
+    }
+    if (environ_map.get("ZERVER_IPC_SOCKET")) |path| {
         return try allocator.dupe(u8, path);
     }
-    return try allocator.dupe(u8, DEFAULT_IPC_SOCKET);
+    return try allocator.dupe(u8, ipc_server.defaultEndpoint());
 }
 
-fn getFeatureDir(allocator: std.mem.Allocator) ![]const u8 {
-    if (std.posix.getenv("ZERVER_FEATURE_DIR")) |path| {
+fn getFeatureDir(allocator: std.mem.Allocator, environ_map: *std.process.Environ.Map) ![]const u8 {
+    if (environ_map.get("ZERVER_FEATURE_DIR")) |path| {
         return try allocator.dupe(u8, path);
     }
     return try allocator.dupe(u8, DEFAULT_FEATURE_DIR);

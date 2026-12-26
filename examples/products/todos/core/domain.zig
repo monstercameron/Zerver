@@ -7,6 +7,7 @@
 /// - TodoId: Value object for identity
 /// - Error types: Domain-specific errors
 const std = @import("std");
+const zerver = @import("zerver");
 
 /// Todo status enumeration
 pub const TodoStatus = enum {
@@ -94,7 +95,7 @@ pub const OperationLatency = struct {
     }
 
     pub fn random(self: OperationLatency) u32 {
-        var prng = std.Random.DefaultPrng.init(std.time.timestamp());
+        var prng = std.Random.DefaultPrng.init(@intCast(zerver.runtime_io.nowSec()));
         const rand = prng.random();
         const range = self.max_ms - self.min_ms;
         const offset = rand.intRangeLessThan(u32, 0, range);

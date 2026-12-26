@@ -29,7 +29,7 @@ test "job system executes submitted jobs" {
 
     var attempt: usize = 0;
     while (counter.value.load(.seq_cst) < total and attempt < 10_000) : (attempt += 1) {
-        std.Thread.sleep(1_000_000); // 1 ms
+        zerver.runtime_io.sleepNs(1_000_000); // 1 ms
     }
 
     try std.testing.expectEqual(total, counter.value.load(.seq_cst));

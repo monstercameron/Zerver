@@ -11,7 +11,7 @@ fn logTest(comptime name: []const u8, comptime status: []const u8) void {
 
 /// Test 1: Router path matching
 fn test_router_matching() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -55,7 +55,7 @@ fn test_router_matching() !void {
 
 /// Test 2: Context and slot management
 fn test_ctx_slots() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -80,7 +80,7 @@ fn test_ctx_slots() !void {
 
 /// Test 3: Request context setup
 fn test_request_context() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -181,7 +181,7 @@ fn test_effect_types() !void {
 
 /// Test 6: Tracer functionality
 fn test_tracer() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
 
     var arena = std.heap.ArenaAllocator.init(gpa.allocator());
@@ -259,7 +259,7 @@ fn test_retry_policies() !void {
 }
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
 
     slog.infof("\n╔════════════════════════════════════════════════════╗", .{});

@@ -28,8 +28,8 @@ pub const SelectBuilder = struct {
     pub fn init(allocator: std.mem.Allocator) SelectBuilder {
         return SelectBuilder{
             .allocator = allocator,
-            .columns = std.ArrayList(ast.Identifier).initCapacity(allocator, 0) catch unreachable,
-            .orderings = std.ArrayList(ast.Ordering).initCapacity(allocator, 0) catch unreachable,
+            .columns = .empty,
+            .orderings = .empty,
         };
     }
 

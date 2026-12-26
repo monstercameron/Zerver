@@ -1,5 +1,5 @@
 // src/zerver/impure/server.zig
-/// Server: HTTP listener, routing, request handling.
+/// Server: concurrent HTTP/1.1 listener, routing, request parsing, and pipeline execution.
 const std = @import("std");
 const types = @import("../core/types.zig");
 const ctx_module = @import("../core/ctx.zig");
@@ -11,28 +11,56 @@ const http_status = @import("../core/http_status.zig").HttpStatus;
 const telemetry = @import("../observability/telemetry.zig");
 const correlation = @import("../observability/correlation.zig");
 const net_handler = @import("../runtime/handler.zig");
-const http_connection = @import("../runtime/http/connection.zig");
 const http_headers = @import("../runtime/http/headers.zig");
+const http_request_reader = @import("../runtime/http/request_reader.zig");
 const response_sse = @import("../runtime/http/response/sse.zig");
 const response_formatter = @import("../runtime/http/response/formatter.zig");
+const runtime_io = @import("../runtime/io.zig");
 
 const default_content_type = "text/plain; charset=utf-8";
-// TODO: Content negotiation: defaulting to text/plain may conflict with negotiated media types; consider deriving from route/renderer.
 
 pub const Address = struct {
     ip: [4]u8,
     port: u16,
 };
 
+pub const TraceMode = enum {
+    off,
+    auto,
+    always,
+};
+
 pub const Config = struct {
     addr: Address,
     on_error: *const fn (*ctx_module.CtxBase) anyerror!types.Decision,
     debug: bool = false,
+    /// Per-request tracing mode:
+    /// - `.off`: never create a Tracer or emit `X-Zerver-Trace`
+    /// - `.auto`: enable when `debug == true` or request includes `X-Zerver-Trace: 1`
+    /// - `.always`: always record the in-memory X-ray timeline for every request
+    trace_mode: TraceMode = .auto,
+    /// Control whether `X-Zerver-Trace` JSON is serialized into HTTP response headers:
+    /// - `null` (default): emit when `debug == true` or request includes `X-Zerver-Trace: 1`
+    /// - `true`: always serialize `X-Zerver-Trace` when tracing is enabled
+    /// - `false`: keep full in-memory X-ray timeline (`ctx.formatTimeline`, OTEL) without header JSON overhead
+    emit_trace_header: ?bool = null,
     telemetry: telemetry.RequestTelemetryOptions = .{},
+    /// Allowed Content-Type media types for incoming requests (null = standard web/API defaults + `+json`).
+    allowed_content_types: ?[]const []const u8 = null,
+    /// Allowed Accept media types for content negotiation (null = text/plain for RFC 9110 default).
+    allowed_accept_types: ?[]const []const u8 = null,
+    /// Maximum number of active + queued accepted connections before returning 503 Service Unavailable.
+    max_connections: usize = 256,
+    /// Number of worker threads (0 = auto min(cpu_count, 16), min 2).
+    worker_count: usize = 0,
+    /// Idle keep-alive timeout in milliseconds between requests on a persistent connection.
+    keep_alive_timeout_ms: u32 = 15_000,
+    /// Maximum allowed HTTP request header section size in bytes (mapped to 431).
+    max_header_bytes: usize = 8192,
+    /// Maximum allowed HTTP request body size in bytes (mapped to 413).
+    max_body_bytes: usize = 1024 * 1024,
 };
 
-// Re-export correlation types from correlation module
-const CorrelationSource = correlation.CorrelationSource;
 const CorrelationContext = correlation.CorrelationContext;
 
 /// Flow stores slug and spec.
@@ -41,26 +69,112 @@ const Flow = struct {
     spec: types.FlowSpec,
 };
 
-/// Simple HTTP request parser (MVP).
+/// Parsed HTTP request referencing slices backed by `request_text` or `arena`.
 pub const ParsedRequest = struct {
     method: types.Method,
     path: []const u8,
     headers: std.StringHashMap(std.ArrayList([]const u8)),
     query: std.StringHashMap([]const u8),
     body: []const u8,
+    keep_alive: bool = true,
 };
 
-/// Response result that can be either complete or streaming
+/// Response result that can be either complete or streaming.
 pub const ResponseResult = union(enum) {
     complete: []const u8,
     streaming: StreamingResponse,
 };
 
-/// Streaming response for SSE and other use cases
+/// Streaming response for SSE and other use cases.
 pub const StreamingResponse = struct {
     headers: []const u8,
     writer: *const fn (*anyopaque, []const u8) anyerror!void,
     context: *anyopaque,
+};
+
+const HandledRequest = struct {
+    result: ResponseResult,
+    keep_alive: bool,
+};
+
+/// Bounded ring queue of accepted TCP streams shared between the accept thread
+/// and the fixed worker pool.
+const ConnectionQueue = struct {
+    items: []std.Io.net.Stream,
+    max_total: usize,
+    head: usize = 0,
+    tail: usize = 0,
+    count: usize = 0,
+    active_connections: usize = 0,
+    closed: bool = false,
+    mutex: runtime_io.Mutex = .{},
+    not_empty: runtime_io.Condition = .{},
+
+    fn init(allocator: std.mem.Allocator, max_connections: usize) !ConnectionQueue {
+        const cap = @max(max_connections, 1);
+        const items = try allocator.alloc(std.Io.net.Stream, cap);
+        return .{
+            .items = items,
+            .max_total = cap,
+        };
+    }
+
+    fn deinit(self: *ConnectionQueue, allocator: std.mem.Allocator) void {
+        const io = runtime_io.io();
+        while (self.count > 0) {
+            const stream = self.items[self.head];
+            self.head = (self.head + 1) % self.items.len;
+            self.count -= 1;
+            stream.close(io);
+        }
+        allocator.free(self.items);
+    }
+
+    fn tryPush(self: *ConnectionQueue, stream: std.Io.net.Stream) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        if (self.closed) return false;
+        if (self.count >= self.items.len) return false;
+        if (self.count + self.active_connections >= self.max_total) return false;
+
+        self.items[self.tail] = stream;
+        self.tail = (self.tail + 1) % self.items.len;
+        self.count += 1;
+        self.not_empty.signal();
+        return true;
+    }
+
+    fn pop(self: *ConnectionQueue) ?std.Io.net.Stream {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        while (self.count == 0 and !self.closed) {
+            self.not_empty.wait(&self.mutex);
+        }
+        if (self.count == 0 and self.closed) {
+            return null;
+        }
+
+        const stream = self.items[self.head];
+        self.head = (self.head + 1) % self.items.len;
+        self.count -= 1;
+        self.active_connections += 1;
+        return stream;
+    }
+
+    fn connectionDone(self: *ConnectionQueue) void {
+        self.mutex.lock();
+        self.active_connections -= 1;
+        self.mutex.unlock();
+    }
+
+    fn close(self: *ConnectionQueue) void {
+        self.mutex.lock();
+        self.closed = true;
+        self.not_empty.broadcast();
+        self.mutex.unlock();
+    }
 };
 
 pub const Server = struct {
@@ -71,18 +185,20 @@ pub const Server = struct {
     flows: std.ArrayList(Flow),
     global_before: std.ArrayList(types.Step),
     telemetry_options: telemetry.RequestTelemetryOptions,
+    running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    in_accept_loop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    bound_port: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
 
-    // Re-export SSE types and functions from response_sse module
+    // Re-export SSE types and functions from response_sse module.
     pub const SSEEvent = response_sse.SSEEvent;
 
-    /// Format an SSE event according to HTML Living Standard
-    /// Note: For SSE performance optimization notes, see src/zerver/runtime/http/response/sse.zig
+    /// Format an SSE event according to HTML Living Standard.
     pub fn formatSSEEvent(self: *Server, event: SSEEvent, arena: std.mem.Allocator) ![]const u8 {
         _ = self;
         return response_sse.formatEvent(arena, event);
     }
 
-    /// Create an SSE streaming response
+    /// Create an SSE streaming response.
     pub fn createSSEResponse(self: *Server, writer: *const fn (*anyopaque, []const u8) anyerror!void, context: *anyopaque) types.Response {
         _ = self;
         return response_sse.createResponse(writer, context);
@@ -91,7 +207,7 @@ pub const Server = struct {
     pub fn init(
         allocator: std.mem.Allocator,
         cfg: Config,
-        effect_handler: *const fn (*const types.Effect, u32) anyerror!types.EffectResult,
+        effect_handler: types.EffectHandlerFn,
     ) !Server {
         return Server{
             .allocator = allocator,
@@ -105,9 +221,53 @@ pub const Server = struct {
     }
 
     pub fn deinit(self: *Server) void {
+        self.stop();
         self.router.deinit();
         self.flows.deinit(self.allocator);
         self.global_before.deinit(self.allocator);
+    }
+
+    /// Return the OS-assigned listening port (useful when configured with port 0).
+    pub fn boundPort(self: *const Server) u16 {
+        return self.bound_port.load(.acquire);
+    }
+
+    /// Gracefully stop a running `listen()` call, waking `accept()` safely on Windows
+    /// via a loopback self-connect instead of closing the socket underneath it.
+    pub fn stop(self: *Server) void {
+        const was_running = self.running.swap(false, .acq_rel);
+        if (!was_running) return;
+
+        if (self.in_accept_loop.load(.acquire)) {
+            const port = self.bound_port.load(.acquire);
+            if (port != 0) {
+                self.wakeAcceptLoop(port);
+            }
+            var waited_ms: u32 = 0;
+            while (self.in_accept_loop.load(.acquire) and waited_ms < 2000) : (waited_ms += 1) {
+                runtime_io.sleepMs(1);
+            }
+        }
+    }
+
+    fn wakeAcceptLoop(self: *const Server, port: u16) void {
+        const io = runtime_io.io();
+        const wake_ip: [4]u8 = if (self.config.addr.ip[0] == 0 and
+            self.config.addr.ip[1] == 0 and
+            self.config.addr.ip[2] == 0 and
+            self.config.addr.ip[3] == 0)
+            .{ 127, 0, 0, 1 }
+        else
+            self.config.addr.ip;
+
+        const wake_addr = std.Io.net.IpAddress{
+            .ip4 = .{
+                .bytes = wake_ip,
+                .port = port,
+            },
+        };
+        const stream = wake_addr.connect(io, .{ .mode = .stream }) catch return;
+        stream.close(io);
     }
 
     /// Register global middleware chain.
@@ -128,56 +288,61 @@ pub const Server = struct {
         });
     }
 
-    /// Get all registered routes (for introspection/debugging)
-    /// Caller owns the returned slice and must free it
-    pub fn getAllRoutes(self: *Server, allocator: std.mem.Allocator) ![]router_module.Router.RouteInfo {
+    /// Get all registered routes (for introspection/debugging).
+    /// Caller owns the returned slice and must free it.
+    pub fn getAllRoutes(self: *Server, allocator: std.mem.Allocator) ![]router_module.Router(types.RouteSpec).RouteInfo {
         return self.router.getAllRoutes(allocator);
     }
 
     /// Execute a pipeline for a request context.
+    /// Uses a stack-local copy of `self.executor` so concurrent worker threads
+    /// never race on `Executor.telemetry_ctx`.
     pub fn executePipeline(
         self: *Server,
         ctx_base: *ctx_module.CtxBase,
-        telemetry_ctx: *telemetry.Telemetry,
+        telemetry_ctx: ?*telemetry.Telemetry,
         before_steps: []const types.Step,
         main_steps: []const types.Step,
     ) !types.Decision {
-        // Execute global before chain
+        var req_executor = self.executor;
+        req_executor.telemetry_ctx = telemetry_ctx;
+
         for (self.global_before.items) |before_step| {
-            telemetry_ctx.stepStart(.global_before, before_step.name);
-            const decision = try self.executor.executeStepWithTelemetry(ctx_base, before_step.call, telemetry_ctx);
-            telemetry_ctx.stepEnd(.global_before, before_step.name, @tagName(decision));
+            const decision = if (telemetry_ctx) |t| blk: {
+                t.stepStart(.global_before, before_step.name);
+                const d = try req_executor.executeStepWithTelemetry(ctx_base, before_step.call, t);
+                t.stepEnd(.global_before, before_step.name, @tagName(d));
+                break :blk d;
+            } else try req_executor.executeStep(ctx_base, before_step.call);
             if (decision != .Continue) {
                 return decision;
             }
         }
 
-        // Execute route-specific before chain
         for (before_steps) |before_step| {
-            telemetry_ctx.stepStart(.route_before, before_step.name);
-            const decision = try self.executor.executeStepWithTelemetry(ctx_base, before_step.call, telemetry_ctx);
-            telemetry_ctx.stepEnd(.route_before, before_step.name, @tagName(decision));
+            const decision = if (telemetry_ctx) |t| blk: {
+                t.stepStart(.route_before, before_step.name);
+                const d = try req_executor.executeStepWithTelemetry(ctx_base, before_step.call, t);
+                t.stepEnd(.route_before, before_step.name, @tagName(d));
+                break :blk d;
+            } else try req_executor.executeStep(ctx_base, before_step.call);
             if (decision != .Continue) {
                 return decision;
             }
         }
 
-        // Execute main steps
         for (main_steps) |main_step| {
-            telemetry_ctx.stepStart(.main, main_step.name);
-            const ptr = @intFromPtr(main_step.call);
-            slog.debug("Executing step", &.{
-                slog.Attr.string("step", main_step.name),
-                slog.Attr.int("ptr", @as(i64, @intCast(ptr))),
-            });
-            const decision = try self.executor.executeStepWithTelemetry(ctx_base, main_step.call, telemetry_ctx);
-            telemetry_ctx.stepEnd(.main, main_step.name, @tagName(decision));
+            const decision = if (telemetry_ctx) |t| blk: {
+                t.stepStart(.main, main_step.name);
+                const d = try req_executor.executeStepWithTelemetry(ctx_base, main_step.call, t);
+                t.stepEnd(.main, main_step.name, @tagName(d));
+                break :blk d;
+            } else try req_executor.executeStep(ctx_base, main_step.call);
             if (decision != .Continue) {
                 return decision;
             }
         }
 
-        // If we reach here with no final decision, return Continue
         return .Continue;
     }
 
@@ -189,197 +354,207 @@ pub const Server = struct {
         request_text: []const u8,
         arena: std.mem.Allocator,
     ) !ResponseResult {
+        return (try self.handleRequestInternal(request_text, arena)).result;
+    }
+
+    fn handleRequestInternal(
+        self: *Server,
+        request_text: []const u8,
+        arena: std.mem.Allocator,
+    ) !HandledRequest {
         const parsed = self.parseRequest(request_text, arena) catch |err| {
-            switch (err) {
-                error.MissingHostHeader => {
-                    return ResponseResult{ .complete = try self.httpResponse(.{
-                        .status = http_status.bad_request,
-                        .body = .{ .complete = "Bad Request: Missing Host header (required for HTTP/1.1)" },
-                        .headers = &[_]types.Header{
-                            .{ .name = "Content-Type", .value = default_content_type },
-                        },
-                    }, arena, false, false, "", null) };
-                },
-                error.MultipleHostHeader => {
-                    return ResponseResult{ .complete = try self.httpResponse(.{
-                        .status = http_status.bad_request,
-                        .body = .{ .complete = "Bad Request: Multiple Host headers" },
-                        .headers = &[_]types.Header{
-                            .{ .name = "Content-Type", .value = default_content_type },
-                        },
-                    }, arena, false, false, "", null) };
-                },
-                error.InvalidRequest, error.InvalidMethod, error.UnsupportedVersion, error.InvalidUri, error.UserinfoNotAllowed, error.InvalidHeaderFieldName => {
-                    return ResponseResult{ .complete = try self.httpResponse(.{
-                        .status = http_status.bad_request,
-                        .body = .{ .complete = "Bad Request" },
-                        .headers = &[_]types.Header{
-                            .{ .name = "Content-Type", .value = default_content_type },
-                        },
-                    }, arena, false, false, "", null) };
-                },
-                error.MultipleContentLength, error.InvalidContentLength, error.ContentLengthMismatch, error.InvalidPercentEncoding, error.InvalidChunkedEncoding, error.TransferEncodingConflict, error.TrailerFieldNotDeclared, error.TrailerHeaderWithoutChunked => {
-                    return ResponseResult{ .complete = try self.httpResponse(.{
-                        .status = http_status.bad_request,
-                        .body = .{ .complete = "Bad Request: Invalid request format" },
-                        .headers = &[_]types.Header{
-                            .{ .name = "Content-Type", .value = default_content_type },
-                        },
-                    }, arena, false, false, "", null) };
-                },
-                error.ExpectationFailed => {
-                    return ResponseResult{ .complete = try self.httpResponse(.{
-                        .status = http_status.expectation_failed,
-                        .body = .{ .complete = "Expectation Failed: Unsupported Expect header" },
-                        .headers = &[_]types.Header{
-                            .{ .name = "Content-Type", .value = default_content_type },
-                        },
-                    }, arena, false, false, "", null) };
-                },
-                error.UnexpectedBody => {
-                    return ResponseResult{ .complete = try self.httpResponse(.{
-                        .status = http_status.bad_request,
-                        .body = .{ .complete = "Bad Request: Body not allowed for this method" },
-                        .headers = &[_]types.Header{
-                            .{ .name = "Content-Type", .value = default_content_type },
-                        },
-                    }, arena, false, false, "", null) };
-                },
-                error.ContentLengthRequired => {
-                    return ResponseResult{ .complete = try self.httpResponse(.{
-                        .status = http_status.length_required,
-                        .body = .{ .complete = "Length Required: Content-Length header is required" },
-                        .headers = &[_]types.Header{
-                            .{ .name = "Content-Type", .value = default_content_type },
-                        },
-                    }, arena, false, false, "", null) };
-                },
-                error.UnsupportedContentEncoding => {
-                    return ResponseResult{ .complete = try self.httpResponse(.{
-                        .status = http_status.unsupported_media_type,
-                        .body = .{ .complete = "Unsupported Media Type: Content-Encoding not supported" },
-                        .headers = &[_]types.Header{
-                            .{ .name = "Content-Type", .value = default_content_type },
-                        },
-                    }, arena, false, false, "", null) };
-                },
-                error.UnsupportedContentType => {
-                    return ResponseResult{ .complete = try self.httpResponse(.{
-                        .status = http_status.unsupported_media_type,
-                        .body = .{ .complete = "Unsupported Media Type: Content-Type not supported" },
-                        .headers = &[_]types.Header{
-                            .{ .name = "Content-Type", .value = default_content_type },
-                        },
-                    }, arena, false, false, "", null) };
-                },
-                error.NotAcceptable => {
-                    return ResponseResult{ .complete = try self.httpResponse(.{
-                        .status = http_status.not_acceptable,
-                        .body = .{ .complete = "Not Acceptable: Requested representation not available" },
-                        .headers = &[_]types.Header{
-                            .{ .name = "Content-Type", .value = default_content_type },
-                        },
-                    }, arena, false, false, "", null) };
-                },
-                error.UnsupportedTeValue => {
-                    return ResponseResult{ .complete = try self.httpResponse(.{
-                        .status = http_status.not_implemented,
-                        .body = .{ .complete = "Not Implemented: TE header contains unsupported value" },
-                        .headers = &[_]types.Header{
-                            .{ .name = "Content-Type", .value = default_content_type },
-                        },
-                    }, arena, false, false, "", null) };
-                },
-                error.UpgradeUnsupported => {
-                    return ResponseResult{ .complete = try self.httpResponse(.{
-                        .status = http_status.upgrade_required,
-                        .body = .{ .complete = "Upgrade Required: Protocol upgrade not supported" },
-                        .headers = &[_]types.Header{
-                            .{ .name = "Content-Type", .value = default_content_type },
-                        },
-                    }, arena, false, false, "", null) };
-                },
-                else => {
-                    return ResponseResult{ .complete = try self.httpResponse(.{
-                        .status = http_status.internal_server_error,
-                        .body = .{ .complete = "Internal Server Error" },
-                        .headers = &[_]types.Header{
-                            .{ .name = "Content-Type", .value = default_content_type },
-                        },
-                    }, arena, false, false, "", null) };
-                },
-            }
+            const resp = switch (err) {
+                error.MissingHostHeader => try self.httpResponse(.{
+                    .status = http_status.bad_request,
+                    .body = .{ .complete = "Bad Request: Missing Host header (required for HTTP/1.1)" },
+                    .headers = &[_]types.Header{
+                        .{ .name = "Content-Type", .value = default_content_type },
+                    },
+                }, arena, false, false, "", null),
+                error.MultipleHostHeader => try self.httpResponse(.{
+                    .status = http_status.bad_request,
+                    .body = .{ .complete = "Bad Request: Multiple Host headers" },
+                    .headers = &[_]types.Header{
+                        .{ .name = "Content-Type", .value = default_content_type },
+                    },
+                }, arena, false, false, "", null),
+                error.InvalidRequest, error.InvalidMethod, error.UnsupportedVersion, error.InvalidUri, error.UserinfoNotAllowed, error.InvalidHeaderFieldName => try self.httpResponse(.{
+                    .status = http_status.bad_request,
+                    .body = .{ .complete = "Bad Request" },
+                    .headers = &[_]types.Header{
+                        .{ .name = "Content-Type", .value = default_content_type },
+                    },
+                }, arena, false, false, "", null),
+                error.MultipleContentLength, error.InvalidContentLength, error.ContentLengthMismatch, error.InvalidPercentEncoding, error.InvalidChunkedEncoding, error.TransferEncodingConflict, error.TrailerFieldNotDeclared, error.TrailerHeaderWithoutChunked => try self.httpResponse(.{
+                    .status = http_status.bad_request,
+                    .body = .{ .complete = "Bad Request: Invalid request format" },
+                    .headers = &[_]types.Header{
+                        .{ .name = "Content-Type", .value = default_content_type },
+                    },
+                }, arena, false, false, "", null),
+                error.HeaderFieldsTooLarge => try self.httpResponse(.{
+                    .status = http_status.request_header_fields_too_large,
+                    .body = .{ .complete = "Request Header Fields Too Large" },
+                    .headers = &[_]types.Header{
+                        .{ .name = "Content-Type", .value = default_content_type },
+                    },
+                }, arena, false, false, "", null),
+                error.PayloadTooLarge => try self.httpResponse(.{
+                    .status = http_status.payload_too_large,
+                    .body = .{ .complete = "Payload Too Large" },
+                    .headers = &[_]types.Header{
+                        .{ .name = "Content-Type", .value = default_content_type },
+                    },
+                }, arena, false, false, "", null),
+                error.ExpectationFailed => try self.httpResponse(.{
+                    .status = http_status.expectation_failed,
+                    .body = .{ .complete = "Expectation Failed: Unsupported Expect header" },
+                    .headers = &[_]types.Header{
+                        .{ .name = "Content-Type", .value = default_content_type },
+                    },
+                }, arena, false, false, "", null),
+                error.UnexpectedBody => try self.httpResponse(.{
+                    .status = http_status.bad_request,
+                    .body = .{ .complete = "Bad Request: Body not allowed for this method" },
+                    .headers = &[_]types.Header{
+                        .{ .name = "Content-Type", .value = default_content_type },
+                    },
+                }, arena, false, false, "", null),
+                error.ContentLengthRequired => try self.httpResponse(.{
+                    .status = http_status.length_required,
+                    .body = .{ .complete = "Length Required: Content-Length header is required" },
+                    .headers = &[_]types.Header{
+                        .{ .name = "Content-Type", .value = default_content_type },
+                    },
+                }, arena, false, false, "", null),
+                error.UnsupportedContentEncoding => try self.httpResponse(.{
+                    .status = http_status.unsupported_media_type,
+                    .body = .{ .complete = "Unsupported Media Type: Content-Encoding not supported" },
+                    .headers = &[_]types.Header{
+                        .{ .name = "Content-Type", .value = default_content_type },
+                    },
+                }, arena, false, false, "", null),
+                error.UnsupportedContentType => try self.httpResponse(.{
+                    .status = http_status.unsupported_media_type,
+                    .body = .{ .complete = "Unsupported Media Type: Content-Type not supported" },
+                    .headers = &[_]types.Header{
+                        .{ .name = "Content-Type", .value = default_content_type },
+                    },
+                }, arena, false, false, "", null),
+                error.NotAcceptable => try self.httpResponse(.{
+                    .status = http_status.not_acceptable,
+                    .body = .{ .complete = "Not Acceptable: Requested representation not available" },
+                    .headers = &[_]types.Header{
+                        .{ .name = "Content-Type", .value = default_content_type },
+                    },
+                }, arena, false, false, "", null),
+                error.UnsupportedTeValue => try self.httpResponse(.{
+                    .status = http_status.not_implemented,
+                    .body = .{ .complete = "Not Implemented: TE header contains unsupported value" },
+                    .headers = &[_]types.Header{
+                        .{ .name = "Content-Type", .value = default_content_type },
+                    },
+                }, arena, false, false, "", null),
+                error.UpgradeUnsupported => try self.httpResponse(.{
+                    .status = http_status.upgrade_required,
+                    .body = .{ .complete = "Upgrade Required: Protocol upgrade not supported" },
+                    .headers = &[_]types.Header{
+                        .{ .name = "Content-Type", .value = default_content_type },
+                    },
+                }, arena, false, false, "", null),
+                else => try self.httpResponse(.{
+                    .status = http_status.internal_server_error,
+                    .body = .{ .complete = "Internal Server Error" },
+                    .headers = &[_]types.Header{
+                        .{ .name = "Content-Type", .value = default_content_type },
+                    },
+                }, arena, false, false, "", null),
+            };
+            return .{ .result = .{ .complete = resp }, .keep_alive = false };
         };
 
         var ctx = try ctx_module.CtxBase.init(arena);
         defer ctx.deinit();
 
-        ctx.method_str = try self.methodToString(parsed.method, arena);
+        ctx.method_str = methodToString(parsed.method);
         ctx.path_str = parsed.path;
         ctx.body = parsed.body;
         ctx.request_bytes = request_text.len;
 
-        slog.debug("HTTP request parsed", &.{
-            slog.Attr.string("method", ctx.method_str),
-            slog.Attr.string("path", ctx.path_str),
-            slog.Attr.uint("body_len", parsed.body.len),
-        });
-
-        var header_iter = parsed.headers.iterator();
-        while (header_iter.next()) |entry| {
-            if (entry.value_ptr.items.len == 1) {
-                try ctx.headers.put(entry.key_ptr.*, entry.value_ptr.items[0]);
-            } else {
-                var combined = try std.ArrayList(u8).initCapacity(arena, 64);
-                for (entry.value_ptr.items, 0..) |value, i| {
-                    if (i > 0) try combined.appendSlice(arena, ", ");
-                    try combined.appendSlice(arena, value);
+        const header_count = parsed.headers.count();
+        if (header_count > 0) {
+            try ctx.headers.ensureTotalCapacity(header_count);
+            var header_iter = parsed.headers.iterator();
+            while (header_iter.next()) |entry| {
+                if (entry.value_ptr.items.len == 1) {
+                    ctx.headers.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.items[0]);
+                } else {
+                    var combined = try std.ArrayList(u8).initCapacity(arena, 64);
+                    for (entry.value_ptr.items, 0..) |value, i| {
+                        if (i > 0) try combined.appendSlice(arena, ", ");
+                        try combined.appendSlice(arena, value);
+                    }
+                    ctx.headers.putAssumeCapacity(entry.key_ptr.*, combined.items);
                 }
-                try ctx.headers.put(entry.key_ptr.*, combined.items);
             }
         }
 
-        var query_iter = parsed.query.iterator();
-        while (query_iter.next()) |entry| {
-            try ctx.query.put(entry.key_ptr.*, entry.value_ptr.*);
-        }
+        // Move parsed query map directly into ctx (zero copy; ctx.deinit frees it).
+        ctx.query.deinit();
+        ctx.query = parsed.query;
 
         const correlation_ctx = try correlation.resolveCorrelation(parsed.headers, arena);
         ctx.setRequestId(correlation_ctx.id);
 
-        slog.debug("Correlation resolved", &.{
-            slog.Attr.string("correlation_id", correlation_ctx.id),
-            slog.Attr.string("correlation_source", @tagName(correlation_ctx.source)),
-        });
-
         if (correlation_ctx.header_name.len != 0 and correlation_ctx.header_value.len != 0) {
-            if (ctx.headers.get(correlation_ctx.header_name) != null) {
-                ctx.headers.put(correlation_ctx.header_name, correlation_ctx.header_value) catch {};
-            } else {
-                const header_name_owned = ctx.allocator.dupe(u8, correlation_ctx.header_name) catch null;
-                const header_name_slice: []const u8 = if (header_name_owned) |owned|
-                    @as([]const u8, owned)
-                else
-                    correlation_ctx.header_name;
-                ctx.headers.put(header_name_slice, correlation_ctx.header_value) catch {};
-            }
+            ctx.headers.put(correlation_ctx.header_name, correlation_ctx.header_value) catch {};
         }
 
-        var tracer = tracer_module.Tracer.init(arena);
-        defer tracer.deinit();
+        const trace_header_requested = if (parsed.headers.get("x-zerver-trace")) |vals| blk: {
+            for (vals.items) |v| {
+                if (std.mem.eql(u8, std.mem.trim(u8, v, " \t"), "1")) break :blk true;
+            }
+            break :blk false;
+        } else false;
 
-        const telemetry_init = telemetry.buildInitOptions(self.telemetry_options, self.config.debug);
-        var telemetry_ctx = try telemetry.Telemetry.init(arena, &tracer, telemetry_init);
-        defer telemetry_ctx.deinit();
+        const trace_enabled = switch (self.config.trace_mode) {
+            .off => false,
+            .always => true,
+            .auto => self.config.debug or trace_header_requested,
+        };
+        const emit_trace_hdr = trace_enabled and (self.config.emit_trace_header orelse (self.config.debug or trace_header_requested));
+        const enable_telemetry_logs = self.telemetry_options.enable_logs orelse false;
+        const needs_telemetry = trace_enabled or self.telemetry_options.subscriber != null or enable_telemetry_logs;
 
-        telemetry_ctx.requestStart(&ctx);
+        var tracer_storage: tracer_module.Tracer = undefined;
+        var tracer_ptr: ?*tracer_module.Tracer = null;
+        var telemetry_storage: telemetry.Telemetry = undefined;
+        var telemetry_ptr: ?*telemetry.Telemetry = null;
+        defer {
+            ctx.tracer = null;
+            if (telemetry_ptr) |t| t.deinit();
+            if (tracer_ptr) |t| t.deinit();
+        }
 
-        const keep_alive = self.shouldKeepAlive(parsed.headers);
+        if (needs_telemetry) {
+            tracer_storage = tracer_module.Tracer.init(arena);
+            tracer_ptr = &tracer_storage;
+            if (trace_enabled) {
+                ctx.tracer = tracer_ptr;
+            }
+            const telemetry_init = telemetry.buildInitOptions(self.telemetry_options, self.config.debug);
+            telemetry_storage = try telemetry.Telemetry.init(arena, tracer_ptr.?, telemetry_init);
+            telemetry_ptr = &telemetry_storage;
+            telemetry_ptr.?.requestStart(&ctx);
+        }
+
+        const keep_alive = parsed.keep_alive;
+        const is_head = parsed.method == .HEAD;
 
         if (parsed.method == .OPTIONS) {
-            telemetry_ctx.stepStart(.system, "options_handler");
+            if (telemetry_ptr) |t| t.stepStart(.system, "options_handler");
             const allowed_methods = try self.router.getAllowedMethods(parsed.path, arena);
-            telemetry_ctx.stepEnd(.system, "options_handler", "Continue");
+            if (telemetry_ptr) |t| t.stepEnd(.system, "options_handler", "Continue");
 
             const response_body = try std.fmt.allocPrint(arena, "Allow: {s}", .{allowed_methods});
             const response = types.Response{
@@ -389,14 +564,16 @@ pub const Server = struct {
                     .{ .name = "Allow", .value = allowed_methods },
                 },
             };
-            telemetry_ctx.recordResponseMetrics(telemetry.Telemetry.responseMetricsFromResponse(response));
-            const trace_header = telemetry_ctx.finish(.{
+            const trace_header = finishTelemetry(telemetry_ptr, response, .{
                 .status_code = http_status.ok,
                 .outcome = "options",
                 .error_ctx = null,
-            }, arena) catch "";
+            }, emit_trace_hdr, arena);
 
-            return ResponseResult{ .complete = try self.httpResponse(response, arena, false, keep_alive, trace_header, correlation_ctx) };
+            return .{
+                .result = .{ .complete = try self.httpResponse(response, arena, false, keep_alive, trace_header, correlation_ctx) },
+                .keep_alive = keep_alive,
+            };
         }
 
         if (parsed.method == .CONNECT or parsed.method == .TRACE) {
@@ -412,33 +589,36 @@ pub const Server = struct {
             };
 
             ctx.status_code = response.status;
-            ctx.runExitCallbacks();
-
-            telemetry_ctx.recordResponseMetrics(telemetry.Telemetry.responseMetricsFromResponse(response));
-            const outcome = telemetry.RequestOutcome{
+            const trace_header = finishTelemetry(telemetry_ptr, response, .{
                 .status_code = response.status,
                 .outcome = if (parsed.method == .CONNECT) "ConnectNotImplemented" else "TraceNotImplemented",
                 .error_ctx = null,
-            };
-            const trace_header = telemetry_ctx.finish(outcome, arena) catch "";
+            }, emit_trace_hdr, arena);
+            ctx.runExitCallbacks();
 
-            return ResponseResult{ .complete = try self.httpResponse(response, arena, false, keep_alive, trace_header, correlation_ctx) };
+            return .{
+                .result = .{ .complete = try self.httpResponse(response, arena, false, keep_alive, trace_header, correlation_ctx) },
+                .keep_alive = keep_alive,
+            };
         }
 
         var route_match_opt = try self.router.match(parsed.method, parsed.path, arena);
-        if (route_match_opt == null and parsed.method == .HEAD) {
+        if (route_match_opt == null and is_head) {
             route_match_opt = try self.router.match(.GET, parsed.path, arena);
         }
 
         if (route_match_opt) |route_match| {
-            telemetry_ctx.stepStart(.system, "route_match");
-            var param_iter = route_match.params.iterator();
-            while (param_iter.next()) |entry| {
-                try ctx.params.put(entry.key_ptr.*, entry.value_ptr.*);
+            if (telemetry_ptr) |t| t.stepStart(.system, "route_match");
+            if (route_match.params.count() > 0) {
+                try ctx.params.ensureTotalCapacity(route_match.params.count());
+                var param_iter = route_match.params.iterator();
+                while (param_iter.next()) |entry| {
+                    ctx.params.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
+                }
             }
-            telemetry_ctx.stepEnd(.system, "route_match", "Continue");
+            if (telemetry_ptr) |t| t.stepEnd(.system, "route_match", "Continue");
 
-            const decision = try self.executePipeline(&ctx, &telemetry_ctx, route_match.handler.before, route_match.handler.steps);
+            const decision = try self.executePipeline(&ctx, telemetry_ptr, route_match.handler.before, route_match.handler.steps);
 
             var outcome = telemetry.RequestOutcome{
                 .status_code = ctx.status(),
@@ -454,45 +634,46 @@ pub const Server = struct {
                 else => {},
             }
 
-            return try self.renderResponse(&ctx, &telemetry_ctx, decision, outcome, arena, keep_alive, correlation_ctx);
+            const result = try self.renderResponse(&ctx, telemetry_ptr, decision, outcome, arena, is_head, keep_alive, emit_trace_hdr, correlation_ctx);
+            return .{ .result = result, .keep_alive = keep_alive };
         }
 
-        if (route_match_opt == null) {
-            const allowed_methods = try self.router.getAllowedMethods(parsed.path, arena);
-            if (!std.mem.eql(u8, allowed_methods, "OPTIONS")) {
-                const headers = [_]types.Header{
-                    .{ .name = "Allow", .value = allowed_methods },
-                    .{ .name = "Content-Type", .value = "text/plain" },
-                };
-                const response = types.Response{
-                    .status = http_status.method_not_allowed,
-                    .headers = &headers,
-                    .body = .{ .complete = "Method Not Allowed" },
-                };
+        const allowed_methods = try self.router.getAllowedMethods(parsed.path, arena);
+        if (!std.mem.eql(u8, allowed_methods, "OPTIONS")) {
+            const headers = [_]types.Header{
+                .{ .name = "Allow", .value = allowed_methods },
+                .{ .name = "Content-Type", .value = "text/plain" },
+            };
+            const response = types.Response{
+                .status = http_status.method_not_allowed,
+                .headers = &headers,
+                .body = .{ .complete = "Method Not Allowed" },
+            };
 
-                ctx.status_code = response.status;
-                ctx.runExitCallbacks();
+            ctx.status_code = response.status;
+            const trace_header = finishTelemetry(telemetry_ptr, response, .{
+                .status_code = response.status,
+                .outcome = "MethodNotAllowed",
+                .error_ctx = types.ErrorCtx{ .what = "routing", .key = parsed.path },
+            }, emit_trace_hdr, arena);
+            ctx.runExitCallbacks();
 
-                telemetry_ctx.recordResponseMetrics(telemetry.Telemetry.responseMetricsFromResponse(response));
-                const outcome = telemetry.RequestOutcome{
-                    .status_code = response.status,
-                    .outcome = "MethodNotAllowed",
-                    .error_ctx = types.ErrorCtx{ .what = "routing", .key = parsed.path },
-                };
-                const trace_header = telemetry_ctx.finish(outcome, arena) catch "";
-
-                return ResponseResult{ .complete = try self.httpResponse(response, arena, false, keep_alive, trace_header, correlation_ctx) };
-            }
+            return .{
+                .result = .{ .complete = try self.httpResponse(response, arena, false, keep_alive, trace_header, correlation_ctx) },
+                .keep_alive = keep_alive,
+            };
         }
 
         if (parsed.method == .POST and std.mem.startsWith(u8, parsed.path, "/flow/v1/")) {
             const slug = parsed.path[9..];
             for (self.flows.items) |flow| {
                 if (std.mem.eql(u8, flow.slug, slug)) {
-                    telemetry_ctx.stepStart(.system, "flow_match");
-                    telemetry_ctx.stepEnd(.system, "flow_match", "Continue");
+                    if (telemetry_ptr) |t| {
+                        t.stepStart(.system, "flow_match");
+                        t.stepEnd(.system, "flow_match", "Continue");
+                    }
 
-                    const decision = try self.executePipeline(&ctx, &telemetry_ctx, flow.spec.before, flow.spec.steps);
+                    const decision = try self.executePipeline(&ctx, telemetry_ptr, flow.spec.before, flow.spec.steps);
 
                     var outcome = telemetry.RequestOutcome{
                         .status_code = ctx.status(),
@@ -508,7 +689,8 @@ pub const Server = struct {
                         else => {},
                     }
 
-                    return try self.renderResponse(&ctx, &telemetry_ctx, decision, outcome, arena, keep_alive, correlation_ctx);
+                    const result = try self.renderResponse(&ctx, telemetry_ptr, decision, outcome, arena, is_head, keep_alive, emit_trace_hdr, correlation_ctx);
+                    return .{ .result = result, .keep_alive = keep_alive };
                 }
             }
         }
@@ -524,21 +706,23 @@ pub const Server = struct {
             .error_ctx = not_found_error.ctx,
         };
 
-        return self.renderError(&ctx, &telemetry_ctx, not_found_error, outcome, arena, keep_alive, correlation_ctx);
+        const result = try self.renderError(&ctx, telemetry_ptr, not_found_error, outcome, arena, is_head, keep_alive, emit_trace_hdr, correlation_ctx);
+        return .{ .result = result, .keep_alive = keep_alive };
     }
 
-    /// Parse an HTTP request (MVP: very simplified).
+    /// Single-pass HTTP/1.1 request parser avoiding redundant allocations and rescans.
     fn parseRequest(self: *Server, text: []const u8, arena: std.mem.Allocator) !ParsedRequest {
-        var lines = std.mem.splitSequence(u8, text, "\r\n");
+        var pos: usize = 0;
 
         // Parse request line: "GET /path HTTP/1.1"
-        const request_line = lines.next() orelse return error.InvalidRequest;
-        var request_parts = std.mem.tokenizeScalar(u8, request_line, ' ');
+        const req_line_end = std.mem.indexOfPos(u8, text, pos, "\r\n") orelse return error.InvalidRequest;
+        const request_line = text[pos..req_line_end];
+        pos = req_line_end + 2;
 
+        var request_parts = std.mem.tokenizeScalar(u8, request_line, ' ');
         const method_str = request_parts.next() orelse return error.InvalidRequest;
         const path_str = request_parts.next() orelse return error.InvalidRequest;
         const version_str = request_parts.next() orelse return error.InvalidRequest;
-
         if (request_parts.next() != null) {
             return error.InvalidRequest;
         }
@@ -549,35 +733,37 @@ pub const Server = struct {
         }
 
         const method = try self.parseMethod(method_str);
-        const path_with_query = try arena.dupe(u8, path_str);
 
         // RFC 9110 Section 4.2.2 - CONNECT uses authority-form targets, others use origin/absolute.
         const normalized_target = blk: {
             if (method == .CONNECT) {
-                try self.validateAuthorityForm(path_with_query);
-                break :blk path_with_query;
+                try self.validateAuthorityForm(path_str);
+                break :blk path_str;
             }
-
-            // RFC 9110 Section 4.2.3, 4.2.4 - Validate and normalize URI
-            break :blk try self.validateAndNormalizeUri(path_with_query, arena);
+            break :blk try self.validateAndNormalizeUri(path_str, arena);
         };
 
         // Parse path and query string
         var path = normalized_target;
         var query = std.StringHashMap([]const u8).init(arena);
-
         if (std.mem.indexOfScalar(u8, normalized_target, '?')) |query_start| {
             path = normalized_target[0..query_start];
             const query_str = normalized_target[query_start + 1 ..];
             try self.parseQueryString(query_str, &query, arena);
         }
 
-        // path is already a slice into arena-allocated normalized_target, no need to duplicate
-
-        // Parse headers (until empty line)
+        // Single-pass header parsing, tracking exact byte offset of the message body.
         var headers = std.StringHashMap(std.ArrayList([]const u8)).init(arena);
-        while (lines.next()) |line| {
-            if (line.len == 0) break; // Empty line = end of headers
+        var body_start: ?usize = null;
+
+        while (std.mem.indexOfPos(u8, text, pos, "\r\n")) |line_end| {
+            const line = text[pos..line_end];
+            pos = line_end + 2;
+
+            if (line.len == 0) {
+                body_start = pos;
+                break;
+            }
 
             const colon_idx = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidHeaderFieldName;
 
@@ -587,28 +773,32 @@ pub const Server = struct {
                 return error.InvalidHeaderFieldName;
             }
             try validateHeaderFieldName(header_name_trimmed);
-            const header_name = try std.ascii.allocLowerString(arena, header_name_trimmed);
 
-            const header_value_raw = line[colon_idx + 1 ..];
-            const header_value_trimmed = std.mem.trim(u8, header_value_raw, " \t");
-            const header_value = try arena.dupe(u8, header_value_trimmed);
+            const header_name = if (asciiNeedsLower(header_name_trimmed))
+                try std.ascii.allocLowerString(arena, header_name_trimmed)
+            else
+                header_name_trimmed;
+
+            const header_value_trimmed = std.mem.trim(u8, line[colon_idx + 1 ..], " \t");
 
             const gop = try headers.getOrPut(header_name);
             if (!gop.found_existing) {
                 gop.value_ptr.* = try std.ArrayList([]const u8).initCapacity(arena, 1);
             }
-            try gop.value_ptr.append(arena, header_value);
+            try gop.value_ptr.append(arena, header_value_trimmed);
         }
+
+        const hdr_end = (body_start orelse return error.InvalidRequest) - 4;
+        if (hdr_end > self.config.max_header_bytes) {
+            return error.HeaderFieldsTooLarge;
+        }
+        const raw_body = text[body_start.?..];
 
         // RFC 9110 Section 7.2 - HTTP/1.1 requires exactly one Host header
         const host_values = headers.get("host") orelse return error.MissingHostHeader;
         if (host_values.items.len != 1) {
             return error.MultipleHostHeader;
         }
-
-        // RFC 9110 Section 6 - Parse message body with proper framing
-        const body_start = std.mem.indexOf(u8, text, "\r\n\r\n") orelse return error.InvalidRequest;
-        const raw_body = text[body_start + 4 ..];
 
         // Parse Content-Length and Transfer-Encoding
         var content_length: ?usize = null;
@@ -624,9 +814,9 @@ pub const Server = struct {
         }
 
         if (headers.get("expect")) |expect_values| {
-            // RFC 9110 Section 10.1.1 - Only support the 100-continue expectation; reject all others.
+            // RFC 9110 Section 10.1.1 - Only support 100-continue; reject all others.
             for (expect_values.items) |raw_value| {
-                var token_it = std.mem.splitSequence(u8, raw_value, ",");
+                var token_it = std.mem.splitScalar(u8, raw_value, ',');
                 var saw_supported = false;
                 while (token_it.next()) |token| {
                     const trimmed = std.mem.trim(u8, token, " \t");
@@ -637,7 +827,6 @@ pub const Server = struct {
                     }
                     return error.ExpectationFailed;
                 }
-
                 if (!saw_supported and raw_value.len > 0) {
                     return error.ExpectationFailed;
                 }
@@ -647,7 +836,7 @@ pub const Server = struct {
         if (headers.get("content-encoding")) |encoding_values| {
             var unsupported = false;
             for (encoding_values.items) |raw_value| {
-                var token_it = std.mem.splitSequence(u8, raw_value, ",");
+                var token_it = std.mem.splitScalar(u8, raw_value, ',');
                 while (token_it.next()) |token| {
                     const trimmed = std.mem.trim(u8, token, " \t");
                     if (trimmed.len == 0) continue;
@@ -657,61 +846,60 @@ pub const Server = struct {
                 }
                 if (unsupported) break;
             }
-
             if (unsupported) {
                 return error.UnsupportedContentEncoding;
             }
         }
 
         if (headers.get("accept")) |accept_values| {
-            // TODO: Negotiation: selection hardcodes text/plain; derive from route-supported representations instead of rejecting broadly.
-            if (!http_headers.acceptsTextPlain(accept_values.items, self.allocator)) {
+            const accept_ok = if (self.config.allowed_accept_types) |allowed|
+                http_headers.acceptsMediaTypes(accept_values.items, allowed, arena)
+            else
+                http_headers.acceptsTextPlain(accept_values.items, arena);
+            if (!accept_ok) {
                 return error.NotAcceptable;
             }
         }
 
         if (headers.get("accept-language")) |accept_language_values| {
-            if (!http_headers.acceptLanguageAllowsEnglish(accept_language_values.items, self.allocator)) {
+            if (!http_headers.acceptLanguageAllowsEnglish(accept_language_values.items, arena)) {
                 return error.NotAcceptable;
             }
         }
 
         if (headers.get("accept-charset")) |accept_charset_values| {
-            if (!http_headers.acceptCharsetAllowsUtf8(accept_charset_values.items, self.allocator)) {
+            if (!http_headers.acceptCharsetAllowsUtf8(accept_charset_values.items, arena)) {
                 return error.NotAcceptable;
             }
         }
 
         if (headers.get("accept-encoding")) |accept_encoding_values| {
-            if (!http_headers.acceptEncodingAllowsIdentity(accept_encoding_values.items, self.allocator)) {
+            if (!http_headers.acceptEncodingAllowsIdentity(accept_encoding_values.items, arena)) {
                 return error.NotAcceptable;
             }
         }
 
         if (headers.get("te")) |te_values| {
             var unsupported_te = false;
-            var token_buffer = std.ArrayList(u8).initCapacity(self.allocator, 0) catch return error.UnsupportedTeValue;
-            defer token_buffer.deinit(self.allocator);
+            var token_buffer = std.ArrayList(u8).initCapacity(arena, 0) catch return error.UnsupportedTeValue;
 
             for (te_values.items) |raw_value| {
-                var token_it = std.mem.splitSequence(u8, raw_value, ",");
+                var token_it = std.mem.splitScalar(u8, raw_value, ',');
                 while (token_it.next()) |token| {
                     const trimmed = std.mem.trim(u8, token, " \t");
                     if (trimmed.len == 0) continue;
 
-                    const sanitized_raw = http_headers.sanitizeHeaderSegment(trimmed, &token_buffer, self.allocator) catch return error.UnsupportedTeValue;
+                    const sanitized_raw = http_headers.sanitizeHeaderSegment(trimmed, &token_buffer, arena) catch return error.UnsupportedTeValue;
                     const sanitized = std.mem.trim(u8, sanitized_raw, " \t");
                     if (sanitized.len == 0) continue;
 
                     const semicolon_idx = std.mem.indexOfScalar(u8, sanitized, ';');
                     const coding = std.mem.trim(u8, if (semicolon_idx) |idx| sanitized[0..idx] else sanitized, " \t");
                     const params = if (semicolon_idx) |idx| sanitized[idx + 1 ..] else "";
-
                     if (coding.len == 0) continue;
 
-                    // TODO: RFC 9110: 'chunked' MUST NOT appear in TE; only 'trailers' token is defined here; consider rejecting 'chunked'.
                     if (std.ascii.eqlIgnoreCase(coding, "trailers") or std.ascii.eqlIgnoreCase(coding, "chunked")) {
-                        if (!http_headers.qAllowsSelection(params, self.allocator)) {
+                        if (!http_headers.qAllowsSelection(params, arena)) {
                             unsupported_te = true;
                             break;
                         }
@@ -728,19 +916,21 @@ pub const Server = struct {
             }
         }
 
+        // Compute both Upgrade check and keep-alive persistence in a single Connection scan.
         var connection_requests_upgrade = false;
+        var keep_alive = true;
         if (headers.get("connection")) |connection_values| {
             for (connection_values.items) |value| {
-                var token_it = std.mem.splitSequence(u8, value, ",");
+                var token_it = std.mem.splitScalar(u8, value, ',');
                 while (token_it.next()) |token| {
                     const trimmed = std.mem.trim(u8, token, " \t");
                     if (trimmed.len == 0) continue;
                     if (std.ascii.eqlIgnoreCase(trimmed, "upgrade")) {
                         connection_requests_upgrade = true;
-                        break;
+                    } else if (std.ascii.eqlIgnoreCase(trimmed, "close")) {
+                        keep_alive = false;
                     }
                 }
-                if (connection_requests_upgrade) break;
             }
         }
 
@@ -750,7 +940,7 @@ pub const Server = struct {
 
         if (headers.get("transfer-encoding")) |te_values| {
             for (te_values.items) |raw_value| {
-                var token_it = std.mem.splitSequence(u8, raw_value, ",");
+                var token_it = std.mem.splitScalar(u8, raw_value, ',');
                 while (token_it.next()) |token| {
                     const trimmed = std.mem.trim(u8, token, " \t");
                     if (trimmed.len == 0) continue;
@@ -761,14 +951,12 @@ pub const Server = struct {
                     }
                 }
             }
-
             if (unsupported_transfer_encoding) {
                 return error.InvalidChunkedEncoding;
             }
         }
 
         if (has_transfer_encoding and content_length != null) {
-            // TODO: Error mapping: prefer 400 Bad Request for conflicting framing vs generic parse error; ensure consistent telemetry.
             return error.TransferEncodingConflict;
         }
 
@@ -781,12 +969,15 @@ pub const Server = struct {
             allowed_trailer_storage = std.StringHashMap(void).init(arena);
 
             for (trailer_values.items) |raw_value| {
-                var name_it = std.mem.splitSequence(u8, raw_value, ",");
+                var name_it = std.mem.splitScalar(u8, raw_value, ',');
                 while (name_it.next()) |segment| {
                     const trimmed = std.mem.trim(u8, segment, " \t");
                     if (trimmed.len == 0) continue;
                     try validateHeaderFieldName(trimmed);
-                    const lower = try std.ascii.allocLowerString(arena, trimmed);
+                    const lower = if (asciiNeedsLower(trimmed))
+                        try std.ascii.allocLowerString(arena, trimmed)
+                    else
+                        trimmed;
                     try allowed_trailer_storage.put(lower, {});
                 }
             }
@@ -794,46 +985,31 @@ pub const Server = struct {
             if (allowed_trailer_storage.count() != 0) {
                 allowed_trailers = &allowed_trailer_storage;
             }
-            // TODO: Restrict disallowed trailer fields (e.g., Content-Length, Host, Transfer-Encoding) per RFC; enforce at parse time.
         }
 
         if (has_trailer_header and !has_transfer_encoding) {
             return error.TrailerHeaderWithoutChunked;
         }
 
-        // RFC 9110 Section 6.4 - Validate message body framing
+        // RFC 9110 Section 6.4 - Validate message body framing (zero-copy for non-chunked bodies).
         var body: []const u8 = "";
 
         if (has_transfer_encoding) {
-            // RFC 9112 Section 6 - Parse chunked encoding
             body = try self.parseChunkedBody(raw_body, arena, &headers, allowed_trailers);
         } else if (content_length) |cl| {
-            // Content-Length specified - body must be exactly this length
+            if (cl > self.config.max_body_bytes) {
+                return error.PayloadTooLarge;
+            }
             if (raw_body.len != cl) {
-                slog.err("Content-Length mismatch", &.{
-                    slog.Attr.uint("declared_len", cl),
-                    slog.Attr.uint("actual_len", raw_body.len),
-                    slog.Attr.string("path", path),
-                });
                 return error.ContentLengthMismatch;
             }
-            slog.debug("Content-Length verified", &.{
-                slog.Attr.uint("content_length", cl),
-                slog.Attr.uint("raw_body_len", raw_body.len),
-                slog.Attr.string("path", path),
-            });
             body = raw_body;
         } else {
-            // No Content-Length or Transfer-Encoding
-            // RFC 9110 Section 6.3 - For methods that typically don't have bodies
             if (method == .GET or method == .HEAD or method == .DELETE or method == .OPTIONS or method == .TRACE or method == .CONNECT) {
-                // These methods should not have bodies
                 if (raw_body.len > 0) {
                     return error.UnexpectedBody;
                 }
             } else {
-                // For other methods (POST, PUT, PATCH), require Content-Length
-                // TODO: RFC nuance: an absent length implies zero-length body; 411 Length Required is optional, not mandatory.
                 return error.ContentLengthRequired;
             }
         }
@@ -843,7 +1019,11 @@ pub const Server = struct {
         }
 
         if (headers.get("content-type")) |content_type_values| {
-            if (!http_headers.contentTypeAllowsTextPlain(content_type_values.items, self.allocator)) {
+            const ct_ok = if (self.config.allowed_content_types) |allowed|
+                http_headers.contentTypeAllowsMediaTypes(content_type_values.items, allowed, false, arena)
+            else
+                http_headers.contentTypeAllowsDefault(content_type_values.items, arena);
+            if (!ct_ok) {
                 return error.UnsupportedContentType;
             }
         }
@@ -853,13 +1033,13 @@ pub const Server = struct {
             .path = path,
             .headers = headers,
             .query = query,
-            .body = try arena.dupe(u8, body),
+            .body = body,
+            .keep_alive = keep_alive,
         };
     }
 
     fn parseMethod(self: *Server, text: []const u8) !types.Method {
         _ = self;
-        // RFC 9110 Section 9 - Support all standard HTTP methods
         if (std.mem.eql(u8, text, "GET")) return .GET;
         if (std.mem.eql(u8, text, "HEAD")) return .HEAD;
         if (std.mem.eql(u8, text, "POST")) return .POST;
@@ -880,45 +1060,37 @@ pub const Server = struct {
         };
     }
 
-    fn methodToString(self: *Server, method: types.Method, arena: std.mem.Allocator) ![]const u8 {
-        _ = self;
+    fn methodToString(method: types.Method) []const u8 {
         return switch (method) {
-            .GET => try arena.dupe(u8, "GET"),
-            .HEAD => try arena.dupe(u8, "HEAD"),
-            .POST => try arena.dupe(u8, "POST"),
-            .PUT => try arena.dupe(u8, "PUT"),
-            .DELETE => try arena.dupe(u8, "DELETE"),
-            .CONNECT => try arena.dupe(u8, "CONNECT"),
-            .OPTIONS => try arena.dupe(u8, "OPTIONS"),
-            .TRACE => try arena.dupe(u8, "TRACE"),
-            .PATCH => try arena.dupe(u8, "PATCH"),
+            .GET => "GET",
+            .HEAD => "HEAD",
+            .POST => "POST",
+            .PUT => "PUT",
+            .DELETE => "DELETE",
+            .CONNECT => "CONNECT",
+            .OPTIONS => "OPTIONS",
+            .TRACE => "TRACE",
+            .PATCH => "PATCH",
         };
     }
 
     fn parseQueryString(self: *Server, query_str: []const u8, query_map: *std.StringHashMap([]const u8), arena: std.mem.Allocator) !void {
         _ = self;
-        var it = std.mem.splitSequence(u8, query_str, "&");
+        var it = std.mem.splitScalar(u8, query_str, '&');
         while (it.next()) |param| {
             if (std.mem.indexOfScalar(u8, param, '=')) |eq_idx| {
-                const encoded_key = param[0..eq_idx];
-                const encoded_value = param[eq_idx + 1 ..];
-
-                // URL decode key and value per RFC 3986
-                const key = try urlDecode(encoded_key, arena);
-                const value = try urlDecode(encoded_value, arena);
-
+                const key = try urlDecode(param[0..eq_idx], arena);
+                const value = try urlDecode(param[eq_idx + 1 ..], arena);
                 try query_map.put(key, value);
             } else if (param.len > 0) {
-                // Parameter without value (e.g., ?flag)
                 const key = try urlDecode(param, arena);
                 try query_map.put(key, "");
             }
         }
     }
 
-    /// URL decode a string per RFC 3986
+    /// URL decode a string per RFC 3986 (zero-alloc when no escapes present).
     fn urlDecode(encoded: []const u8, arena: std.mem.Allocator) ![]const u8 {
-        // Fast-path: if no escapes present, return original slice (no allocation)
         const has_escapes = for (encoded) |c| {
             if (c == '%' or c == '+') break true;
         } else false;
@@ -931,27 +1103,18 @@ pub const Server = struct {
         while (i < encoded.len) {
             const c = encoded[i];
             if (c == '%') {
-                // Percent-encoded sequence: %XX
                 if (i + 2 >= encoded.len) {
                     return error.InvalidPercentEncoding;
                 }
-                const hex1 = encoded[i + 1];
-                const hex2 = encoded[i + 2];
-
-                // Convert hex digits to byte
-                const high = try std.fmt.charToDigit(hex1, 16);
-                const low = try std.fmt.charToDigit(hex2, 16);
-                const byte = @as(u8, @intCast(high * 16 + low));
-
-                try result.append(arena, byte);
+                const high = try std.fmt.charToDigit(encoded[i + 1], 16);
+                const low = try std.fmt.charToDigit(encoded[i + 2], 16);
+                result.appendAssumeCapacity(@as(u8, @intCast(high * 16 + low)));
                 i += 3;
             } else if (c == '+') {
-                // In query strings, + represents space
-                try result.append(arena, ' ');
+                result.appendAssumeCapacity(' ');
                 i += 1;
             } else {
-                // Regular character
-                try result.append(arena, c);
+                result.appendAssumeCapacity(c);
                 i += 1;
             }
         }
@@ -959,15 +1122,12 @@ pub const Server = struct {
         return result.items;
     }
 
-    /// Validate and normalize URI per RFC 9110 Section 4.2.3, 4.2.4
+    /// Validate and normalize URI per RFC 9110 Sections 4.2.3 and 4.2.4.
     fn validateAndNormalizeUri(self: *Server, uri: []const u8, arena: std.mem.Allocator) ![]const u8 {
         _ = self;
-        // RFC 9110 Section 4.2.3 - Reject userinfo in URI
-        // Check for userinfo pattern: scheme://user:pass@host/path
         if (std.mem.indexOf(u8, uri, "://")) |scheme_end| {
             const after_scheme = uri[scheme_end + 3 ..];
             if (std.mem.indexOfScalar(u8, after_scheme, '@')) |at_pos| {
-                // Check if there's a colon before @ (indicating user:pass format)
                 const userinfo_part = after_scheme[0..at_pos];
                 if (std.mem.indexOfScalar(u8, userinfo_part, ':')) |_| {
                     return error.UserinfoNotAllowed;
@@ -975,29 +1135,12 @@ pub const Server = struct {
             }
         }
 
-        // RFC 9110 Section 4.2.4 - Path normalization
-        // For HTTP/1.1, clients are expected to send normalized paths
-        // Basic validation: path should start with / or be * for OPTIONS
-        if (uri.len == 0) {
-            return error.InvalidUri;
-        }
+        if (uri.len == 0) return error.InvalidUri;
+        if (std.mem.indexOfScalar(u8, uri, '#') != null) return error.InvalidUri;
+        if (uri.len >= 2 and uri[0] == '/' and uri[1] == '/') return error.InvalidUri;
+        if (std.mem.eql(u8, uri, "*")) return uri;
 
-        if (std.mem.indexOfScalar(u8, uri, '#') != null) {
-            return error.InvalidUri;
-        }
-
-        if (uri.len >= 2 and uri[0] == '/' and uri[1] == '/') {
-            return error.InvalidUri;
-        }
-
-        // Allow asterisk-form for OPTIONS
-        if (std.mem.eql(u8, uri, "*")) {
-            return uri;
-        }
-
-        // For origin-form and absolute-form, path should be absolute
         if (!std.mem.startsWith(u8, uri, "/")) {
-            // Check if it's an absolute URI (has scheme)
             if (!std.mem.containsAtLeast(u8, uri, 1, "://")) {
                 return error.InvalidUri;
             }
@@ -1012,16 +1155,12 @@ pub const Server = struct {
             }
 
             const after_scheme = uri[scheme_idx + 3 ..];
-            if (after_scheme.len == 0) {
-                return error.InvalidUri;
-            }
+            if (after_scheme.len == 0) return error.InvalidUri;
 
             var suffix_start = after_scheme.len;
-
             if (std.mem.indexOfScalar(u8, after_scheme, '/')) |slash_idx| {
                 suffix_start = slash_idx;
             }
-
             if (std.mem.indexOfScalar(u8, after_scheme, '?')) |query_idx| {
                 if (query_idx < suffix_start) {
                     suffix_start = query_idx;
@@ -1029,45 +1168,31 @@ pub const Server = struct {
             }
 
             const authority = after_scheme[0..suffix_start];
-            if (authority.len == 0) {
-                return error.InvalidUri;
-            }
+            if (authority.len == 0) return error.InvalidUri;
 
             const suffix = if (suffix_start < after_scheme.len) after_scheme[suffix_start..] else "";
             const needs_leading_slash = !(suffix.len > 0 and suffix[0] == '/');
-
             const normalized_len = suffix.len + (if (needs_leading_slash) @as(usize, 1) else 0);
             var buffer = try arena.alloc(u8, normalized_len);
 
             if (needs_leading_slash) {
                 buffer[0] = '/';
             }
-
             if (suffix.len > 0) {
                 const copy_start: usize = if (needs_leading_slash) 1 else 0;
-                const dest = buffer[copy_start .. copy_start + suffix.len];
-                @memcpy(dest, suffix);
+                @memcpy(buffer[copy_start .. copy_start + suffix.len], suffix);
             }
-
             normalized = buffer;
         }
 
-        if (!std.mem.startsWith(u8, normalized, "/")) {
-            return error.InvalidUri;
-        }
+        if (!std.mem.startsWith(u8, normalized, "/")) return error.InvalidUri;
 
         var i: usize = 0;
         while (i < normalized.len) : (i += 1) {
             if (normalized[i] == '%') {
-                if (i + 2 >= normalized.len) {
-                    return error.InvalidPercentEncoding;
-                }
-
-                const h1 = normalized[i + 1];
-                const h2 = normalized[i + 2];
-                _ = std.fmt.charToDigit(h1, 16) catch return error.InvalidPercentEncoding;
-                _ = std.fmt.charToDigit(h2, 16) catch return error.InvalidPercentEncoding;
-
+                if (i + 2 >= normalized.len) return error.InvalidPercentEncoding;
+                _ = std.fmt.charToDigit(normalized[i + 1], 16) catch return error.InvalidPercentEncoding;
+                _ = std.fmt.charToDigit(normalized[i + 2], 16) catch return error.InvalidPercentEncoding;
                 i += 2;
             }
         }
@@ -1077,19 +1202,12 @@ pub const Server = struct {
 
     fn validateAuthorityForm(self: *Server, authority: []const u8) !void {
         _ = self;
-
-        if (authority.len == 0) {
-            return error.InvalidUri;
-        }
-
+        if (authority.len == 0) return error.InvalidUri;
         if (std.mem.indexOfScalar(u8, authority, '#') != null or std.mem.indexOfScalar(u8, authority, '?') != null) {
             return error.InvalidUri;
         }
-
         for (authority) |ch| {
-            if (ch <= 0x20 or ch == 0x7f) {
-                return error.InvalidUri;
-            }
+            if (ch <= 0x20 or ch == 0x7f) return error.InvalidUri;
         }
 
         var host_slice: []const u8 = undefined;
@@ -1097,35 +1215,18 @@ pub const Server = struct {
 
         if (authority[0] == '[') {
             const closing = std.mem.indexOfScalar(u8, authority, ']') orelse return error.InvalidUri;
-            if (closing == 1) {
-                return error.InvalidUri;
-            }
-
+            if (closing == 1) return error.InvalidUri;
             host_slice = authority[1..closing];
-
-            if (closing + 1 >= authority.len or authority[closing + 1] != ':') {
-                return error.InvalidUri;
-            }
-
+            if (closing + 1 >= authority.len or authority[closing + 1] != ':') return error.InvalidUri;
             port_slice = authority[closing + 2 ..];
         } else {
             const colon = std.mem.lastIndexOfScalar(u8, authority, ':') orelse return error.InvalidUri;
-            if (colon == 0) {
-                return error.InvalidUri;
-            }
-
+            if (colon == 0) return error.InvalidUri;
             host_slice = authority[0..colon];
             port_slice = authority[colon + 1 ..];
         }
 
-        if (port_slice.len == 0) {
-            return error.InvalidUri;
-        }
-
-        if (host_slice.len == 0) {
-            return error.InvalidUri;
-        }
-
+        if (port_slice.len == 0 or host_slice.len == 0) return error.InvalidUri;
         _ = std.fmt.parseInt(u16, port_slice, 10) catch return error.InvalidUri;
     }
 
@@ -1145,78 +1246,56 @@ pub const Server = struct {
         };
     }
 
-    /// Determine if connection should be kept alive per RFC 9112 Section 9
-    fn shouldKeepAlive(self: *Server, headers: std.StringHashMap(std.ArrayList([]const u8))) bool {
-        _ = self;
-
-        // RFC 9112 Section 9.3 - HTTP/1.1 connections are persistent by default
-        // unless Connection header contains "close"
-        if (headers.get("connection")) |connection_values| {
-            for (connection_values.items) |value| {
-                // Connection values are comma-separated and case-insensitive
-                var it = std.mem.splitSequence(u8, value, ",");
-                while (it.next()) |token| {
-                    const trimmed = std.mem.trim(u8, token, " \t");
-                    if (std.ascii.eqlIgnoreCase(trimmed, "close")) {
-                        return false;
-                    }
-                }
-            }
+    inline fn asciiNeedsLower(s: []const u8) bool {
+        for (s) |ch| {
+            if (ch >= 'A' and ch <= 'Z') return true;
         }
+        return false;
+    }
 
-        // Default for HTTP/1.1 is keep-alive
-        return true;
+    fn finishTelemetry(
+        telemetry_ptr: ?*telemetry.Telemetry,
+        response: types.Response,
+        outcome: telemetry.RequestOutcome,
+        emit_trace_header: bool,
+        arena: std.mem.Allocator,
+    ) []const u8 {
+        const t = telemetry_ptr orelse return "";
+        t.recordResponseMetrics(telemetry.Telemetry.responseMetricsFromResponse(response));
+        if (!emit_trace_header) {
+            t.finishNoJson(outcome);
+            return "";
+        }
+        return t.finish(outcome, arena) catch "";
     }
 
     /// Render a successful response.
     fn renderResponse(
         self: *Server,
         ctx: *ctx_module.CtxBase,
-        telemetry_ctx: *telemetry.Telemetry,
+        telemetry_ptr: ?*telemetry.Telemetry,
         decision: types.Decision,
         outcome: telemetry.RequestOutcome,
         arena: std.mem.Allocator,
+        is_head: bool,
         keep_alive: bool,
+        trace_enabled: bool,
         correlation_ctx: CorrelationContext,
     ) !ResponseResult {
         const response = switch (decision) {
             .Continue => types.Response{ .status = http_status.ok, .body = .{ .complete = "OK" } },
             .Done => |resp| resp,
             .Fail => |err| {
-                slog.debug("Decision failed", &.{
-                    slog.Attr.int("status", @intCast(err.kind)),
-                    slog.Attr.string("what", err.ctx.what),
-                    slog.Attr.string("key", err.ctx.key),
-                });
-                return self.renderError(ctx, telemetry_ctx, err, outcome, arena, keep_alive, correlation_ctx);
+                return self.renderError(ctx, telemetry_ptr, err, outcome, arena, is_head, keep_alive, trace_enabled, correlation_ctx);
             },
             .need => types.Response{ .status = http_status.internal_server_error, .body = .{ .complete = "Pipeline incomplete" } },
         };
 
-        ctx.runExitCallbacks();
-
-        const response_metrics = telemetry.Telemetry.responseMetricsFromResponse(response);
-        telemetry_ctx.recordResponseMetrics(response_metrics);
-
         var final_outcome = outcome;
         final_outcome.status_code = response.status;
-        const trace_header = telemetry_ctx.finish(final_outcome, arena) catch "";
+        const trace_header = finishTelemetry(telemetry_ptr, response, final_outcome, trace_enabled, arena);
 
-        switch (response.body) {
-            .complete => |body| {
-                slog.debug("Rendering response", &.{
-                    slog.Attr.int("status", @intCast(response.status)),
-                    slog.Attr.int("body_len", @intCast(body.len)),
-                });
-            },
-            .streaming => {
-                slog.debug("Rendering streaming response", &.{
-                    slog.Attr.int("status", @intCast(response.status)),
-                });
-            },
-        }
-
-        const is_head = std.mem.eql(u8, ctx.method_str, "HEAD");
+        ctx.runExitCallbacks();
 
         switch (response.body) {
             .streaming => |streaming| {
@@ -1226,7 +1305,6 @@ pub const Server = struct {
                         .headers = response.headers,
                         .body = .{ .complete = "" },
                     }, arena, true, keep_alive, trace_header, correlation_ctx);
-
                     return ResponseResult{ .complete = headers_only };
                 }
 
@@ -1254,38 +1332,35 @@ pub const Server = struct {
     fn renderError(
         self: *Server,
         ctx: *ctx_module.CtxBase,
-        telemetry_ctx: *telemetry.Telemetry,
+        telemetry_ptr: ?*telemetry.Telemetry,
         _err: types.Error,
         outcome: telemetry.RequestOutcome,
         arena: std.mem.Allocator,
+        is_head: bool,
         keep_alive: bool,
+        trace_enabled: bool,
         correlation_ctx: CorrelationContext,
     ) !ResponseResult {
         ctx.last_error = _err;
         const response = try self.config.on_error(ctx);
-        const is_head = std.mem.eql(u8, ctx.method_str, "HEAD");
 
         var final_response = types.Response{ .status = http_status.internal_server_error, .body = .{ .complete = "Error" } };
-
         switch (response) {
             .Continue => {},
             .Done => |resp| final_response = resp,
             else => {},
         }
 
-        ctx.runExitCallbacks();
-
-        const response_metrics = telemetry.Telemetry.responseMetricsFromResponse(final_response);
-        telemetry_ctx.recordResponseMetrics(response_metrics);
-
         var final_outcome = outcome;
         final_outcome.status_code = final_response.status;
-        const trace_header = telemetry_ctx.finish(final_outcome, arena) catch "";
+        const trace_header = finishTelemetry(telemetry_ptr, final_response, final_outcome, trace_enabled, arena);
+
+        ctx.runExitCallbacks();
 
         return ResponseResult{ .complete = try self.httpResponse(final_response, arena, is_head, keep_alive, trace_header, correlation_ctx) };
     }
 
-    /// Parse chunked transfer encoding per RFC 9112 Section 6
+    /// Parse chunked transfer encoding per RFC 9112 Section 6.
     fn parseChunkedBody(
         self: *Server,
         raw_body: []const u8,
@@ -1293,7 +1368,6 @@ pub const Server = struct {
         headers: *std.StringHashMap(std.ArrayList([]const u8)),
         allowed_trailers: ?*std.StringHashMap(void),
     ) ![]const u8 {
-        _ = self;
 
         var result = try std.ArrayList(u8).initCapacity(arena, 0);
         var pos: usize = 0;
@@ -1303,10 +1377,10 @@ pub const Server = struct {
             const line_end = std.mem.indexOfPos(u8, raw_body, pos, "\r\n") orelse return error.InvalidChunkedEncoding;
             const chunk_size_line = raw_body[pos..line_end];
 
-            var size_section = chunk_size_line;
-            if (std.mem.indexOfScalar(u8, chunk_size_line, ';')) |semicolon_pos| {
-                size_section = chunk_size_line[0..semicolon_pos];
-            }
+            const size_section = if (std.mem.indexOfScalar(u8, chunk_size_line, ';')) |semicolon_pos|
+                chunk_size_line[0..semicolon_pos]
+            else
+                chunk_size_line;
 
             const size_str = std.mem.trim(u8, size_section, " \t");
             if (size_str.len == 0) return error.InvalidChunkedEncoding;
@@ -1335,7 +1409,10 @@ pub const Server = struct {
                         return error.InvalidChunkedEncoding;
                     }
                     try validateHeaderFieldName(name_trimmed);
-                    const name_lower = try std.ascii.allocLowerString(arena, name_trimmed);
+                    const name_lower = if (asciiNeedsLower(name_trimmed))
+                        try std.ascii.allocLowerString(arena, name_trimmed)
+                    else
+                        name_trimmed;
 
                     if (allowed_trailers) |allowed| {
                         if (!allowed.contains(name_lower)) {
@@ -1343,15 +1420,13 @@ pub const Server = struct {
                         }
                     }
 
-                    const value_raw = trailer_line[colon_idx + 1 ..];
-                    const value_trimmed = std.mem.trim(u8, value_raw, " \t");
-                    const value_dup = try arena.dupe(u8, value_trimmed);
+                    const value_trimmed = std.mem.trim(u8, trailer_line[colon_idx + 1 ..], " \t");
 
                     const gop = try headers.getOrPut(name_lower);
                     if (!gop.found_existing) {
                         gop.value_ptr.* = try std.ArrayList([]const u8).initCapacity(arena, 1);
                     }
-                    try gop.value_ptr.append(arena, value_dup);
+                    try gop.value_ptr.append(arena, value_trimmed);
                 }
 
                 if (!saw_final_blank) return error.InvalidChunkedEncoding;
@@ -1360,18 +1435,23 @@ pub const Server = struct {
                 break;
             }
 
-            if (pos + chunk_size + 2 > raw_body.len) {
+            const chunk_end = std.math.add(usize, pos, chunk_size) catch return error.InvalidChunkedEncoding;
+            const after_crlf = std.math.add(usize, chunk_end, 2) catch return error.InvalidChunkedEncoding;
+            if (after_crlf > raw_body.len) {
                 return error.InvalidChunkedEncoding;
             }
 
-            const chunk_data = raw_body[pos .. pos + chunk_size];
-            try result.appendSlice(arena, chunk_data);
+            const next_len = std.math.add(usize, result.items.len, chunk_size) catch return error.PayloadTooLarge;
+            if (next_len > self.config.max_body_bytes) {
+                return error.PayloadTooLarge;
+            }
+            try result.appendSlice(arena, raw_body[pos..chunk_end]);
 
-            if (pos + chunk_size + 2 > raw_body.len or !std.mem.eql(u8, raw_body[pos + chunk_size .. pos + chunk_size + 2], "\r\n")) {
+            if (!std.mem.eql(u8, raw_body[chunk_end..after_crlf], "\r\n")) {
                 return error.InvalidChunkedEncoding;
             }
 
-            pos += chunk_size + 2;
+            pos = after_crlf;
         }
 
         if (!saw_final_chunk or pos != raw_body.len) {
@@ -1392,7 +1472,6 @@ pub const Server = struct {
     ) ![]const u8 {
         _ = self;
 
-        // Map CorrelationContext to CorrelationHeader for formatter
         const correlation_header: ?response_formatter.CorrelationHeader = if (correlation_ctx) |ctx|
             response_formatter.CorrelationHeader{
                 .name = ctx.header_name,
@@ -1409,8 +1488,27 @@ pub const Server = struct {
         });
     }
 
-    /// Start listening for HTTP requests (blocking).
+    fn resolveWorkerCount(configured: usize) usize {
+        if (configured > 0) return configured;
+        const cpu = std.Thread.getCpuCount() catch 4;
+        return @min(@max(cpu, 2), 16);
+    }
+
+    fn workerLoop(self: *Server, queue: *ConnectionQueue) void {
+        while (queue.pop()) |stream| {
+            defer queue.connectionDone();
+            self.handleConnection(stream) catch |err| {
+                slog.err("Connection handling failed", &.{
+                    slog.Attr.string("error", @errorName(err)),
+                });
+            };
+        }
+    }
+
+    /// Start listening for HTTP/1.1 requests using a bounded concurrent worker pool.
+    /// Call `stop()` from another thread to wake `accept()` and drain gracefully.
     pub fn listen(self: *Server) !void {
+        const io = runtime_io.io();
         var ip_buf: [32]u8 = undefined;
         const ip_str = std.fmt.bufPrint(&ip_buf, "{d}.{d}.{d}.{d}", .{
             self.config.addr.ip[0],
@@ -1419,121 +1517,132 @@ pub const Server = struct {
             self.config.addr.ip[3],
         }) catch "0.0.0.0";
 
-        const listen_addr = std.net.Address.initIp4(self.config.addr.ip, self.config.addr.port);
-        var listener = try listen_addr.listen(.{ .reuse_address = true });
-        defer listener.deinit();
+        const listen_addr = std.Io.net.IpAddress{
+            .ip4 = .{
+                .bytes = self.config.addr.ip,
+                .port = self.config.addr.port,
+            },
+        };
+        var listener = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer {
+            listener.deinit(io);
+            self.bound_port.store(0, .release);
+            self.running.store(false, .release);
+        }
+
+        const assigned_port = listener.socket.address.getPort();
+        self.bound_port.store(assigned_port, .release);
+        self.running.store(true, .release);
+
+        var queue = try ConnectionQueue.init(self.allocator, self.config.max_connections);
+        defer queue.deinit(self.allocator);
+
+        const worker_count = resolveWorkerCount(self.config.worker_count);
+        const workers = try self.allocator.alloc(std.Thread, worker_count);
+        defer self.allocator.free(workers);
+
+        var spawned: usize = 0;
+        errdefer {
+            queue.close();
+            for (workers[0..spawned]) |t| t.join();
+        }
+        while (spawned < worker_count) : (spawned += 1) {
+            workers[spawned] = try std.Thread.spawn(.{}, workerLoop, .{ self, &queue });
+        }
 
         slog.info("Server ready for HTTP requests", &.{
             slog.Attr.string("host", ip_str),
-            slog.Attr.int("port", @as(i64, @intCast(self.config.addr.port))),
+            slog.Attr.int("port", @as(i64, @intCast(assigned_port))),
+            slog.Attr.uint("workers", worker_count),
+            slog.Attr.uint("max_connections", @max(self.config.max_connections, 1)),
             slog.Attr.string("status", "running"),
         });
 
-        while (true) {
-            const connection = listener.accept() catch |err| {
+        self.in_accept_loop.store(true, .release);
+        while (self.running.load(.acquire)) {
+            const stream = listener.accept(io) catch |err| {
+                if (!self.running.load(.acquire)) break;
                 slog.err("Failed to accept connection", &.{
                     slog.Attr.string("error", @errorName(err)),
                 });
                 continue;
             };
 
-            slog.info("Accepted new connection", &.{});
+            if (!self.running.load(.acquire)) {
+                stream.close(io);
+                break;
+            }
 
-            self.handleConnection(connection) catch |err| {
-                slog.err("Connection handling failed", &.{
-                    slog.Attr.string("error", @errorName(err)),
-                });
-            };
+            if (!queue.tryPush(stream)) {
+                net_handler.sendErrorResponse(stream, "503 Service Unavailable", "Service Unavailable") catch {};
+                stream.close(io);
+            }
+        }
+        self.in_accept_loop.store(false, .release);
+
+        queue.close();
+        for (workers[0..spawned]) |t| {
+            t.join();
         }
     }
 
-    fn handleConnection(self: *Server, connection: std.net.Server.Connection) !void {
-        defer connection.stream.close();
+    fn handleConnection(self: *Server, stream: std.Io.net.Stream) !void {
+        const io = runtime_io.io();
+        defer stream.close(io);
 
-        const keep_alive_timeout_ms: i64 = 60 * 1000;
-        var last_activity = std.time.milliTimestamp();
-
-        while (true) {
-            const now = std.time.milliTimestamp();
-            if (now - last_activity > keep_alive_timeout_ms) {
-                slog.debug("Connection idle timeout", &.{});
-                return;
-            }
-
+        while (self.running.load(.acquire)) {
             var request_arena = std.heap.ArenaAllocator.init(self.allocator);
             defer request_arena.deinit();
 
-            const request_bytes = net_handler.readRequestWithTimeout(
-                connection,
+            const request_bytes = http_request_reader.readRequestWithLimitsAndStop(
+                stream,
                 request_arena.allocator(),
-                5000,
+                self.config.keep_alive_timeout_ms,
+                self.config.max_header_bytes,
+                self.config.max_body_bytes,
+                &self.running,
             ) catch |err| {
                 switch (err) {
-                    error.Timeout, error.ConnectionClosed => {
-                        slog.debug("Request read timeout or connection closed", &.{});
+                    error.Timeout, error.ConnectionClosed => return,
+                    error.HeaderFieldsTooLarge => {
+                        net_handler.sendErrorResponse(stream, "431 Request Header Fields Too Large", "Request Header Fields Too Large") catch {};
                         return;
                     },
-                    else => {
-                        slog.err("Failed to read request", &.{
-                            slog.Attr.string("error", @errorName(err)),
-                        });
+                    error.PayloadTooLarge => {
+                        net_handler.sendErrorResponse(stream, "413 Payload Too Large", "Payload Too Large") catch {};
                         return;
                     },
+                    error.InvalidRequest, error.InvalidChunkedEncoding => {
+                        net_handler.sendErrorResponse(stream, "400 Bad Request", "Bad Request") catch {};
+                        return;
+                    },
+                    else => return,
                 }
             };
 
-            if (request_bytes.len == 0) {
-                slog.debug("Received empty request", &.{});
-                return;
-            }
+            if (request_bytes.len == 0) return;
 
-            last_activity = std.time.milliTimestamp();
-
-            const preview_len = @min(request_bytes.len, 120);
-            slog.info("Received HTTP request", &.{
-                slog.Attr.uint("bytes", request_bytes.len),
-                slog.Attr.string("preview", request_bytes[0..preview_len]),
-            });
-
-            if (request_bytes.len > 0) {
-                const line_end = std.mem.indexOf(u8, request_bytes, "\r\n") orelse request_bytes.len;
-                const request_line = request_bytes[0..line_end];
-                slog.info("HTTP request line", &.{
-                    slog.Attr.string("line", request_line),
-                });
-            }
-
-            const response_result = self.handleRequest(request_bytes, request_arena.allocator()) catch |err| {
+            const handled = self.handleRequestInternal(request_bytes, request_arena.allocator()) catch |err| {
                 slog.err("Failed to handle request", &.{
                     slog.Attr.string("error", @errorName(err)),
                 });
-                try net_handler.sendErrorResponse(connection, "500 Internal Server Error", "Internal Server Error");
+                try net_handler.sendErrorResponse(stream, "500 Internal Server Error", "Internal Server Error");
                 return;
             };
 
-            slog.info("handleRequest completed", &.{
-                slog.Attr.enumeration("result", response_result),
-            });
-
-            switch (response_result) {
+            switch (handled.result) {
                 .complete => |response| {
-                    try net_handler.sendResponse(connection, response);
-                    slog.info("Response sent successfully", &.{});
+                    try net_handler.sendResponse(stream, response);
                 },
                 .streaming => |streaming_resp| {
-                    try net_handler.sendStreamingResponse(connection, streaming_resp.headers, streaming_resp.writer, streaming_resp.context);
-                    slog.info("Streaming response initiated", &.{});
+                    try net_handler.sendStreamingResponse(stream, streaming_resp.headers, streaming_resp.writer, streaming_resp.context);
                     return;
                 },
             }
 
-            const keep_alive = http_connection.shouldKeepAliveFromRaw(request_bytes);
-            if (!keep_alive) {
-                slog.info("Connection close requested by client", &.{});
+            if (!handled.keep_alive) {
                 return;
             }
-
-            slog.info("Keeping connection alive for next request", &.{});
         }
     }
 };

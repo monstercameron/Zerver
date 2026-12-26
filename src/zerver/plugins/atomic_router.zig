@@ -3,6 +3,7 @@
 /// Provides lock-free reads with atomic pointer swap
 
 const std = @import("std");
+const runtime_io = @import("../runtime/io.zig");
 const slog = @import("../observability/slog.zig");
 const router_mod = @import("../routes/router.zig");
 const route_types = @import("../routes/types.zig");
@@ -18,7 +19,7 @@ pub fn AtomicRouter(comptime HandlerType: type) type {
 
         allocator: std.mem.Allocator,
         current: std.atomic.Value(?*RouterImpl),
-        mutex: std.Thread.Mutex, // Only for swaps, not reads
+        mutex: runtime_io.Mutex, // Only for swaps, not reads
 
         pub fn init(allocator: std.mem.Allocator) !Self {
             const router = try allocator.create(RouterImpl);
@@ -94,8 +95,12 @@ pub fn AtomicRouter(comptime HandlerType: type) type {
         errdefer new_router.deinit();
 
         // Copy all routes from old router to new router
-        for (old_router.routes.items) |route| {
-            try new_router.addRoute(route.method, try self.reconstructPath(route), route.handler);
+        for (&old_router.method_routes) |*bucket| {
+            for (bucket.items) |route| {
+                const path = try self.reconstructPath(route);
+                defer self.allocator.free(path);
+                try new_router.addRoute(route.method, path, route.handler);
+            }
         }
 
         return new_router;
@@ -109,9 +114,9 @@ pub fn AtomicRouter(comptime HandlerType: type) type {
 
         const old_router = self.current.swap(new_router, .acq_rel) orelse unreachable;
 
-        slog.info("Router swapped", .{
-            slog.Attr.int("old_routes", old_router.routes.items.len),
-            slog.Attr.int("new_routes", new_router.routes.items.len),
+        slog.info("Router swapped", &.{
+            slog.Attr.int("old_routes", @intCast(old_router.routeCount())),
+            slog.Attr.int("new_routes", @intCast(new_router.routeCount())),
         });
 
         return old_router;
@@ -147,31 +152,31 @@ pub fn AtomicRouter(comptime HandlerType: type) type {
 
     /// Reconstruct path string from compiled route (for cloning)
     fn reconstructPath(self: *Self, route: RouterImpl.CompiledRoute) ![]const u8 {
-        var buf = std.ArrayList(u8).init(self.allocator);
-        defer buf.deinit();
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(self.allocator);
 
         for (route.pattern.segments) |segment| {
-            try buf.append('/');
+            try buf.append(self.allocator, '/');
             switch (segment) {
-                .literal => |lit| try buf.appendSlice(lit),
+                .literal => |lit| try buf.appendSlice(self.allocator, lit),
                 .param => |name| {
-                    try buf.append(':');
-                    try buf.appendSlice(name);
+                    try buf.append(self.allocator, ':');
+                    try buf.appendSlice(self.allocator, name);
                 },
                 .wildcard => |name| {
-                    try buf.append('*');
-                    try buf.appendSlice(name);
+                    try buf.append(self.allocator, '*');
+                    try buf.appendSlice(self.allocator, name);
                 },
             }
         }
 
-        return try buf.toOwnedSlice();
+        return try buf.toOwnedSlice(self.allocator);
     }
 
     /// Get current route count (for monitoring)
     pub fn getRouteCount(self: *const Self) usize {
         const router = self.getCurrent();
-        return router.routes.items.len;
+        return router.routeCount();
     }
 };
 }
@@ -188,7 +193,7 @@ pub fn RouterLifecycle(comptime HandlerType: type) type {
         allocator: std.mem.Allocator,
         atomic_router: *AtomicRouterImpl,
         draining_router: ?*RouterImpl,
-        mutex: std.Thread.Mutex,
+        mutex: runtime_io.Mutex,
 
         pub fn init(allocator: std.mem.Allocator, atomic_router: *AtomicRouterImpl) Self {
             return .{
@@ -217,8 +222,8 @@ pub fn RouterLifecycle(comptime HandlerType: type) type {
 
         // Clean up any previous draining router
         if (self.draining_router) |old_draining| {
-            slog.warn("Replacing still-draining router", .{
-                slog.Attr.int("routes", old_draining.routes.items.len),
+            slog.warn("Replacing still-draining router", &.{
+                slog.Attr.int("routes", @intCast(old_draining.routeCount())),
             });
             old_draining.deinit();
             self.allocator.destroy(old_draining);
@@ -227,9 +232,9 @@ pub fn RouterLifecycle(comptime HandlerType: type) type {
         // Swap and save old router for draining
         self.draining_router = self.atomic_router.swap(new_router);
 
-        slog.info("Hot reload began", .{
-            slog.Attr.int("active_routes", new_router.routes.items.len),
-            slog.Attr.int("draining_routes", self.draining_router.?.routes.items.len),
+        slog.info("Hot reload began", &.{
+            slog.Attr.int("active_routes", @intCast(new_router.routeCount())),
+            slog.Attr.int("draining_routes", @intCast(self.draining_router.?.routeCount())),
         });
     }
 
@@ -243,7 +248,7 @@ pub fn RouterLifecycle(comptime HandlerType: type) type {
             self.allocator.destroy(router);
             self.draining_router = null;
 
-            slog.info("Hot reload completed", .{});
+            slog.info("Hot reload completed", &.{});
         }
     }
 

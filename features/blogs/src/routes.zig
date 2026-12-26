@@ -76,10 +76,24 @@ const Method = enum(c_int) {
 var g_server: ?*ServerAdapter = null;
 const g_allocator = std.heap.c_allocator;
 
-// SQLite database bindings
-const c = @cImport({
-    @cInclude("sqlite3.h");
-});
+// SQLite FFI declarations (replaces @cImport removed in Zig 0.17.1; matches src/zerver/sql/dialects/sqlite/ffi.zig)
+const c = struct {
+    pub const sqlite3 = opaque {};
+    pub const sqlite3_stmt = opaque {};
+
+    pub const SQLITE_OK: c_int = 0;
+    pub const SQLITE_ROW: c_int = 100;
+    pub const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
+
+    pub extern "c" fn sqlite3_open_v2(filename: [*:0]const u8, ppDb: *?*sqlite3, flags: c_int, zVfs: ?[*:0]const u8) c_int;
+    pub extern "c" fn sqlite3_close(db: *sqlite3) c_int;
+    pub extern "c" fn sqlite3_prepare_v2(db: *sqlite3, zSql: [*:0]const u8, nByte: c_int, ppStmt: *?*sqlite3_stmt, pzTail: [*c][*c]u8) c_int;
+    pub extern "c" fn sqlite3_step(stmt: *sqlite3_stmt) c_int;
+    pub extern "c" fn sqlite3_finalize(stmt: *sqlite3_stmt) c_int;
+    pub extern "c" fn sqlite3_bind_text(stmt: *sqlite3_stmt, index: c_int, text: [*]const u8, n: c_int, destructor: ?*const fn (?*anyopaque) callconv(.c) void) c_int;
+    pub extern "c" fn sqlite3_column_text(stmt: *sqlite3_stmt, iCol: c_int) ?[*:0]const u8;
+    pub extern "c" fn sqlite3_column_int64(stmt: *sqlite3_stmt, iCol: c_int) i64;
+};
 
 /// Blog post structure matching the database schema
 const BlogPost = struct {
@@ -110,7 +124,7 @@ pub fn registerRoutes(server: *anyopaque) c_int {
         const handler_fn: *const fn (*anyopaque, *anyopaque) callconv(.c) c_int = @ptrCast(&handleBlogsPage);
         const result = adapter.addRoute(
             adapter.router,
-            @intFromEnum(Method.GET),
+            @backingInt(Method.GET),
             path.ptr,
             path.len,
             handler_fn,
@@ -124,7 +138,7 @@ pub fn registerRoutes(server: *anyopaque) c_int {
         const handler_fn: *const fn (*anyopaque, *anyopaque) callconv(.c) c_int = @ptrCast(&handleBlogsList);
         const result = adapter.addRoute(
             adapter.router,
-            @intFromEnum(Method.GET),
+            @backingInt(Method.GET),
             path.ptr,
             path.len,
             handler_fn,
@@ -138,7 +152,7 @@ pub fn registerRoutes(server: *anyopaque) c_int {
         const handler_fn: *const fn (*anyopaque, *anyopaque) callconv(.c) c_int = @ptrCast(&handleBlogsRedirect);
         const result = adapter.addRoute(
             adapter.router,
-            @intFromEnum(Method.GET),
+            @backingInt(Method.GET),
             path.ptr,
             path.len,
             handler_fn,
@@ -155,26 +169,26 @@ fn queryBlogPosts(allocator: std.mem.Allocator) ![]BlogPost {
     const db_path = "resources/blog.db";
 
     // Open database
-    const open_result = c.sqlite3_open(db_path.ptr, &db);
-    if (open_result != c.SQLITE_OK) {
+    const open_result = c.sqlite3_open_v2(db_path, &db, c.SQLITE_OPEN_READONLY, null);
+    if (open_result != c.SQLITE_OK or db == null) {
         return error.DatabaseOpenFailed;
     }
-    defer _ = c.sqlite3_close(db);
+    defer _ = c.sqlite3_close(db.?);
 
     // Prepare query
     var stmt: ?*c.sqlite3_stmt = null;
     const query = "SELECT id, title, content, author, created_at, updated_at FROM posts ORDER BY created_at DESC";
     const prep_result = c.sqlite3_prepare_v2(
-        db,
-        query.ptr,
+        db.?,
+        query,
         @intCast(query.len),
         &stmt,
         null,
     );
-    if (prep_result != c.SQLITE_OK) {
+    if (prep_result != c.SQLITE_OK or stmt == null) {
         return error.QueryPrepareFailed;
     }
-    defer _ = c.sqlite3_finalize(stmt);
+    defer _ = c.sqlite3_finalize(stmt.?);
 
     // Collect results
     var posts = try std.ArrayList(BlogPost).initCapacity(allocator, 8);
@@ -185,24 +199,24 @@ fn queryBlogPosts(allocator: std.mem.Allocator) ![]BlogPost {
         posts.deinit(allocator);
     }
 
-    while (c.sqlite3_step(stmt) == c.SQLITE_ROW) {
+    while (c.sqlite3_step(stmt.?) == c.SQLITE_ROW) {
         // Extract columns
-        const id_ptr = c.sqlite3_column_text(stmt, 0);
-        const title_ptr = c.sqlite3_column_text(stmt, 1);
-        const content_ptr = c.sqlite3_column_text(stmt, 2);
-        const author_ptr = c.sqlite3_column_text(stmt, 3);
-        const created_at = c.sqlite3_column_int64(stmt, 4);
-        const updated_at = c.sqlite3_column_int64(stmt, 5);
+        const id_ptr = c.sqlite3_column_text(stmt.?, 0);
+        const title_ptr = c.sqlite3_column_text(stmt.?, 1);
+        const content_ptr = c.sqlite3_column_text(stmt.?, 2);
+        const author_ptr = c.sqlite3_column_text(stmt.?, 3);
+        const created_at = c.sqlite3_column_int64(stmt.?, 4);
+        const updated_at = c.sqlite3_column_int64(stmt.?, 5);
 
         if (id_ptr == null or title_ptr == null or content_ptr == null or author_ptr == null) {
             continue;
         }
 
         // Convert C strings to Zig slices and duplicate
-        const id = try allocator.dupe(u8, std.mem.span(id_ptr));
-        const title = try allocator.dupe(u8, std.mem.span(title_ptr));
-        const content = try allocator.dupe(u8, std.mem.span(content_ptr));
-        const author = try allocator.dupe(u8, std.mem.span(author_ptr));
+        const id = try allocator.dupe(u8, std.mem.span(id_ptr.?));
+        const title = try allocator.dupe(u8, std.mem.span(title_ptr.?));
+        const content = try allocator.dupe(u8, std.mem.span(content_ptr.?));
+        const author = try allocator.dupe(u8, std.mem.span(author_ptr.?));
 
         try posts.append(allocator, .{
             .id = id,
@@ -223,53 +237,53 @@ fn queryBlogPostById(allocator: std.mem.Allocator, post_id: []const u8) !BlogPos
     const db_path = "resources/blog.db";
 
     // Open database
-    const open_result = c.sqlite3_open(db_path.ptr, &db);
-    if (open_result != c.SQLITE_OK) {
+    const open_result = c.sqlite3_open_v2(db_path, &db, c.SQLITE_OPEN_READONLY, null);
+    if (open_result != c.SQLITE_OK or db == null) {
         return error.DatabaseOpenFailed;
     }
-    defer _ = c.sqlite3_close(db);
+    defer _ = c.sqlite3_close(db.?);
 
     // Prepare query with ID parameter
     var stmt: ?*c.sqlite3_stmt = null;
     const query = "SELECT id, title, content, author, created_at, updated_at FROM posts WHERE id = ? LIMIT 1";
     const prep_result = c.sqlite3_prepare_v2(
-        db,
-        query.ptr,
+        db.?,
+        query,
         @intCast(query.len),
         &stmt,
         null,
     );
-    if (prep_result != c.SQLITE_OK) {
+    if (prep_result != c.SQLITE_OK or stmt == null) {
         return error.QueryPrepareFailed;
     }
-    defer _ = c.sqlite3_finalize(stmt);
+    defer _ = c.sqlite3_finalize(stmt.?);
 
     // Bind the ID parameter
     // Pass null (SQLITE_STATIC) since post_id lives for the duration of the query
-    const bind_result = c.sqlite3_bind_text(stmt, 1, post_id.ptr, @intCast(post_id.len), null);
+    const bind_result = c.sqlite3_bind_text(stmt.?, 1, post_id.ptr, @intCast(post_id.len), null);
     if (bind_result != c.SQLITE_OK) {
         return error.BindParameterFailed;
     }
 
     // Execute query and fetch result
-    if (c.sqlite3_step(stmt) == c.SQLITE_ROW) {
+    if (c.sqlite3_step(stmt.?) == c.SQLITE_ROW) {
         // Extract columns
-        const id_ptr = c.sqlite3_column_text(stmt, 0);
-        const title_ptr = c.sqlite3_column_text(stmt, 1);
-        const content_ptr = c.sqlite3_column_text(stmt, 2);
-        const author_ptr = c.sqlite3_column_text(stmt, 3);
-        const created_at = c.sqlite3_column_int64(stmt, 4);
-        const updated_at = c.sqlite3_column_int64(stmt, 5);
+        const id_ptr = c.sqlite3_column_text(stmt.?, 0);
+        const title_ptr = c.sqlite3_column_text(stmt.?, 1);
+        const content_ptr = c.sqlite3_column_text(stmt.?, 2);
+        const author_ptr = c.sqlite3_column_text(stmt.?, 3);
+        const created_at = c.sqlite3_column_int64(stmt.?, 4);
+        const updated_at = c.sqlite3_column_int64(stmt.?, 5);
 
         if (id_ptr == null or title_ptr == null or content_ptr == null or author_ptr == null) {
             return error.InvalidPostData;
         }
 
         // Convert C strings to Zig slices and duplicate
-        const id = try allocator.dupe(u8, std.mem.span(id_ptr));
-        const title = try allocator.dupe(u8, std.mem.span(title_ptr));
-        const content = try allocator.dupe(u8, std.mem.span(content_ptr));
-        const author = try allocator.dupe(u8, std.mem.span(author_ptr));
+        const id = try allocator.dupe(u8, std.mem.span(id_ptr.?));
+        const title = try allocator.dupe(u8, std.mem.span(title_ptr.?));
+        const content = try allocator.dupe(u8, std.mem.span(content_ptr.?));
+        const author = try allocator.dupe(u8, std.mem.span(author_ptr.?));
 
         return BlogPost{
             .id = id,
@@ -301,14 +315,9 @@ fn buildBlogListHTML(allocator: std.mem.Allocator, posts: []const BlogPost) ![]c
     const html = @import("shared/html.zig");
     std.debug.print("[DEBUG] Components imported successfully\n", .{});
 
-    std.debug.print("[DEBUG] Creating html_buffer\n", .{});
-    var html_buffer = try std.ArrayList(u8).initCapacity(allocator, 4096);
-    // Note: No defer deinit here because toOwnedSlice() transfers ownership to caller
-    std.debug.print("[DEBUG] html_buffer created\n", .{});
-
-    std.debug.print("[DEBUG] Getting writer\n", .{});
-    const writer = html_buffer.writer(allocator);
-    std.debug.print("[DEBUG] Writer created\n", .{});
+    var html_out = try std.Io.Writer.Allocating.initCapacity(allocator, 4096);
+    errdefer html_out.deinit();
+    const writer = &html_out.writer;
 
     // Write doctype
     std.debug.print("[DEBUG] Writing doctype\n", .{});
@@ -427,16 +436,16 @@ fn buildBlogListHTML(allocator: std.mem.Allocator, posts: []const BlogPost) ![]c
     }
     std.debug.print("[DEBUG] Cleanup complete\n", .{});
 
-    std.debug.print("[DEBUG] Returning HTML buffer\n", .{});
-    return html_buffer.toOwnedSlice(allocator);
+    return html_out.toOwnedSlice();
 }
 
 /// Build blog list HTML snippet (without full page wrapper) for HTMX swapping
 fn buildBlogListSnippet(allocator: std.mem.Allocator, posts: []const BlogPost) ![]const u8 {
     const components = @import("shared/components.zig");
 
-    var html_buffer = try std.ArrayList(u8).initCapacity(allocator, 2048);
-    const writer = html_buffer.writer(allocator);
+    var html_out = try std.Io.Writer.Allocating.initCapacity(allocator, 2048);
+    errdefer html_out.deinit();
+    const writer = &html_out.writer;
 
     // Convert blog posts to card props
     var card_props = try allocator.alloc(components.BlogPostCardProps, posts.len);
@@ -482,13 +491,14 @@ fn buildBlogListSnippet(allocator: std.mem.Allocator, posts: []const BlogPost) !
         }
     }
 
-    return html_buffer.toOwnedSlice(allocator);
+    return html_out.toOwnedSlice();
 }
 
 /// Build blog post HTML snippet (without full page wrapper) for HTMX swapping
 fn buildBlogPostSnippet(allocator: std.mem.Allocator, post: BlogPost) ![]const u8 {
-    var html_buffer = try std.ArrayList(u8).initCapacity(allocator, 4096);
-    const writer = html_buffer.writer(allocator);
+    var html_out = try std.Io.Writer.Allocating.initCapacity(allocator, 4096);
+    errdefer html_out.deinit();
+    const writer = &html_out.writer;
 
     const date_str = try formatDate(allocator, post.created_at);
     defer allocator.free(date_str);
@@ -522,15 +532,16 @@ fn buildBlogPostSnippet(allocator: std.mem.Allocator, post: BlogPost) ![]const u
 
     try writer.writeAll("</article>");
 
-    return html_buffer.toOwnedSlice(allocator);
+    return html_out.toOwnedSlice();
 }
 
 /// Build homepage HTML using shared components
 fn buildHomepageHTML(allocator: std.mem.Allocator) ![]const u8 {
     const components = @import("shared/components.zig");
 
-    var html_buffer = try std.ArrayList(u8).initCapacity(allocator, 8192);
-    const writer = html_buffer.writer(allocator);
+    var html_out = try std.Io.Writer.Allocating.initCapacity(allocator, 8192);
+    errdefer html_out.deinit();
+    const writer = &html_out.writer;
 
     // Create homepage configuration
     const homepage_config = components.HomepageDocumentDynamicConfig{
@@ -622,7 +633,7 @@ fn buildHomepageHTML(allocator: std.mem.Allocator) ![]const u8 {
     const homepage = components.HomepageDocumentDynamic.init(homepage_config);
     try homepage.render(writer);
 
-    return html_buffer.toOwnedSlice(allocator);
+    return html_out.toOwnedSlice();
 }
 
 /// Handle GET /blogs/{id} route (shows single blog post)

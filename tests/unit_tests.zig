@@ -1,20 +1,22 @@
 // tests/unit_tests.zig
-/// Unit Tests: Comprehensive test suite for core Zerver modules
-/// Tests: router matching, executor decisions, effect handling, CtxView compile-time checks
+/// Unit Tests: Comprehensive test suite for core Zerver modules.
 const std = @import("std");
-const zerver = @import("../src/zerver/root.zig");
+const zerver = @import("zerver");
 
 // ============================================================================
 // Router Tests
 // ============================================================================
 
 test "router: simple path matching" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    var router = zerver.Router.init(allocator);
+    var router = try zerver.Router.init(allocator);
     defer router.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
 
     const spec = zerver.RouteSpec{
         .before = &.{},
@@ -23,17 +25,20 @@ test "router: simple path matching" {
 
     try router.addRoute(.GET, "/", spec);
 
-    const match = try router.match(.GET, "/", allocator);
+    const match = try router.match(.GET, "/", arena.allocator());
     try std.testing.expect(match != null);
 }
 
 test "router: path with parameters" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    var router = zerver.Router.init(allocator);
+    var router = try zerver.Router.init(allocator);
     defer router.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
 
     const spec = zerver.RouteSpec{
         .before = &.{},
@@ -42,25 +47,21 @@ test "router: path with parameters" {
 
     try router.addRoute(.GET, "/todos/:id", spec);
 
-    const match = try router.match(.GET, "/todos/123", allocator);
+    const match = try router.match(.GET, "/todos/123", arena.allocator());
     try std.testing.expect(match != null);
-
-    if (match) |m| {
-        const id = m.params.get("id");
-        try std.testing.expect(id != null);
-        if (id) |id_val| {
-            try std.testing.expectEqualStrings(id_val, "123");
-        }
-    }
+    try std.testing.expectEqualStrings("123", match.?.params.get("id").?);
 }
 
 test "router: no match returns null" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    var router = zerver.Router.init(allocator);
+    var router = try zerver.Router.init(allocator);
     defer router.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
 
     const spec = zerver.RouteSpec{
         .before = &.{},
@@ -69,17 +70,20 @@ test "router: no match returns null" {
 
     try router.addRoute(.GET, "/", spec);
 
-    const match = try router.match(.GET, "/nonexistent", allocator);
+    const match = try router.match(.GET, "/nonexistent", arena.allocator());
     try std.testing.expect(match == null);
 }
 
 test "router: method matching" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    var router = zerver.Router.init(allocator);
+    var router = try zerver.Router.init(allocator);
     defer router.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
 
     const spec = zerver.RouteSpec{
         .before = &.{},
@@ -88,8 +92,7 @@ test "router: method matching" {
 
     try router.addRoute(.GET, "/", spec);
 
-    // POST should not match GET route
-    const match = try router.match(.POST, "/", allocator);
+    const match = try router.match(.POST, "/", arena.allocator());
     try std.testing.expect(match == null);
 }
 
@@ -98,158 +101,118 @@ test "router: method matching" {
 // ============================================================================
 
 test "ctx: slot storage and retrieval" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
 
-    var ctx = try zerver.CtxBase.init(allocator);
+    var ctx = try zerver.CtxBase.init(arena.allocator());
     defer ctx.deinit();
 
-    // Store a string in a slot
     try ctx.slotPutString(0, "test_value");
 
-    // Retrieve it
-    const value = ctx.slotGetString(0);
+    const value = try ctx._get(0, []const u8);
     try std.testing.expect(value != null);
-    if (value) |v| {
-        try std.testing.expectEqualStrings(v, "test_value");
-    }
+    try std.testing.expectEqualStrings("test_value", value.?);
 }
 
 test "ctx: multiple slots" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
 
-    var ctx = try zerver.CtxBase.init(allocator);
+    var ctx = try zerver.CtxBase.init(arena.allocator());
     defer ctx.deinit();
 
     try ctx.slotPutString(0, "slot_0");
     try ctx.slotPutString(1, "slot_1");
     try ctx.slotPutString(2, "slot_2");
 
-    try std.testing.expectEqualStrings(ctx.slotGetString(0).?, "slot_0");
-    try std.testing.expectEqualStrings(ctx.slotGetString(1).?, "slot_1");
-    try std.testing.expectEqualStrings(ctx.slotGetString(2).?, "slot_2");
+    try std.testing.expectEqualStrings("slot_0", (try ctx._get(0, []const u8)).?);
+    try std.testing.expectEqualStrings("slot_1", (try ctx._get(1, []const u8)).?);
+    try std.testing.expectEqualStrings("slot_2", (try ctx._get(2, []const u8)).?);
 }
 
 test "ctx: missing slot returns null" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
     var ctx = try zerver.CtxBase.init(allocator);
     defer ctx.deinit();
 
-    const value = ctx.slotGetString(999);
+    const value = try ctx._get(999, []const u8);
     try std.testing.expect(value == null);
 }
 
 test "ctx: headers and parameters" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
     var ctx = try zerver.CtxBase.init(allocator);
     defer ctx.deinit();
 
-    try ctx.headers.put("Authorization", "Bearer token123");
+    try ctx.headers.put("authorization", "Bearer token123");
     try ctx.params.put("id", "456");
 
-    try std.testing.expectEqualStrings(ctx.header("Authorization").?, "Bearer token123");
-    try std.testing.expectEqualStrings(ctx.param("id").?, "456");
+    try std.testing.expectEqualStrings("Bearer token123", ctx.header("Authorization").?);
+    try std.testing.expectEqualStrings("456", ctx.param("id").?);
 }
 
 // ============================================================================
-// Decision Tests
+// Decision & Effect Tests
 // ============================================================================
 
-test "decision: Continue" {
-    const dec = zerver.Decision{ .Continue = {} };
-    try std.testing.expect(dec == .Continue);
-}
+test "decision: Continue, need, Done, Fail" {
+    const cont = zerver.continue_();
+    try std.testing.expect(cont == .Continue);
 
-test "decision: Done" {
-    const dec = zerver.Decision{
-        .Done = .{
-            .status = 200,
-            .body = "OK",
-        },
+    const effects = [_]zerver.Effect{
+        .{ .db_get = .{ .key = "user:123", .token = 0, .timeout_ms = 300, .required = true } },
     };
-    try std.testing.expect(dec == .Done);
-    try std.testing.expectEqual(dec.Done.status, 200);
+    const need_dec = zerver.need(.{ .effects = &effects, .mode = .Sequential, .join = .all });
+    try std.testing.expect(need_dec == .need);
+    try std.testing.expectEqual(@as(usize, 1), need_dec.need.effects.len);
+
+    const done_dec = zerver.done(.{ .status = 200, .body = .{ .complete = "OK" } });
+    try std.testing.expect(done_dec == .Done);
+    try std.testing.expectEqual(@as(u16, 200), done_dec.Done.status);
+    try std.testing.expectEqualStrings("OK", done_dec.Done.body.complete);
+
+    const fail_dec = zerver.fail(404, "todo", "not_found");
+    try std.testing.expect(fail_dec == .Fail);
+    try std.testing.expectEqual(@as(u16, 404), fail_dec.Fail.kind);
 }
 
-test "decision: Fail" {
-    const dec = zerver.Decision{
-        .Fail = .{
-            .kind = 404,
-            .ctx = .{ .what = "todo", .key = "not_found" },
-        },
+test "effect: DbGet, HttpGet, DbPut creation" {
+    const db_get = zerver.Effect{
+        .db_get = .{ .key = "user:123", .token = 0, .timeout_ms = 300, .required = true },
     };
-    try std.testing.expect(dec == .Fail);
-    try std.testing.expectEqual(dec.Fail.kind, 404);
+    try std.testing.expect(db_get == .db_get);
+    try std.testing.expectEqualStrings("user:123", db_get.db_get.key);
+
+    const http_get = zerver.Effect{
+        .http_get = .{ .url = "https://api.example.com/data", .token = 1, .timeout_ms = 5000, .required = true },
+    };
+    try std.testing.expect(http_get == .http_get);
+    try std.testing.expectEqualStrings("https://api.example.com/data", http_get.http_get.url);
+
+    const db_put = zerver.Effect{
+        .db_put = .{ .key = "order:789", .value = "{}", .token = 2, .idem = "order_create_abc123", .required = true },
+    };
+    try std.testing.expect(db_put == .db_put);
+    try std.testing.expectEqualStrings("order_create_abc123", db_put.db_put.idem);
 }
 
 // ============================================================================
-// Effect Tests
+// Executor & Tracer Tests
 // ============================================================================
 
-test "effect: DbGet creation" {
-    const effect = zerver.Effect{
-        .db_get = .{
-            .key = "user:123",
-            .token = 0,
-            .timeout_ms = 300,
-            .required = true,
-        },
-    };
-
-    try std.testing.expect(effect == .db_get);
-    try std.testing.expectEqualStrings(effect.db_get.key, "user:123");
-    try std.testing.expectEqual(effect.db_get.token, 0);
-}
-
-test "effect: HttpGet creation" {
-    const effect = zerver.Effect{
-        .http_get = .{
-            .url = "https://api.example.com/data",
-            .token = 1,
-            .timeout_ms = 5000,
-            .required = true,
-        },
-    };
-
-    try std.testing.expect(effect == .http_get);
-    try std.testing.expectEqualStrings(effect.http_get.url, "https://api.example.com/data");
-}
-
-test "effect: DbPut with idempotency key" {
-    const effect = zerver.Effect{
-        .db_put = .{
-            .key = "order:789",
-            .value = "{}",
-            .token = 2,
-            .idem = "order_create_abc123",
-            .required = true,
-        },
-    };
-
-    try std.testing.expect(effect == .db_put);
-    try std.testing.expectEqualStrings(effect.db_put.idem, "order_create_abc123");
-}
-
-// ============================================================================
-// Executor Tests
-// ============================================================================
-
-fn dummy_effect_handler(_: *const zerver.Effect, _: u32) anyerror!zerver.executor.EffectResult {
+fn dummy_effect_handler(_: *const zerver.Effect, _: zerver.EffectExecOptions) anyerror!zerver.executor.EffectResult {
     const empty_ptr = @constCast(&[_]u8{});
     return .{ .success = .{ .bytes = empty_ptr[0..], .allocator = null } };
 }
 
 test "executor: init" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -257,144 +220,153 @@ test "executor: init" {
     _ = &executor;
 }
 
-// ============================================================================
-// Tracer Tests
-// ============================================================================
-
-test "tracer: record events" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+test "tracer: record events, toJson, and formatTimeline" {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    var tracer = zerver.tracer.Tracer.init(allocator);
+    var tracer = zerver.Tracer.init(allocator);
     defer tracer.deinit();
 
     tracer.recordRequestStart();
     tracer.recordStepStart("test_step");
+    tracer.recordEffectStart("db_get");
+    tracer.recordEffectEnd("db_get", true);
     tracer.recordStepEnd("test_step", "Continue");
     tracer.recordRequestEnd();
 
-    try std.testing.expect(tracer.events.items.len > 0);
-}
+    try std.testing.expect(tracer.eventCount() > 0);
 
-test "tracer: to_json" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-
-    var arena = std.heap.ArenaAllocator.init(gpa.allocator());
+    var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    var tracer = zerver.tracer.Tracer.init(arena.allocator());
-    defer tracer.deinit();
-
-    tracer.recordRequestStart();
-    tracer.recordRequestEnd();
-
     const json = try tracer.toJson(arena.allocator());
-    try std.testing.expect(json.len > 0);
-    try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "events"));
+    try std.testing.expect(std.mem.indexOf(u8, json, "events") != null);
+
+    const timeline = try tracer.formatTimeline(allocator);
+    defer allocator.free(timeline);
+    try std.testing.expect(std.mem.indexOf(u8, timeline, "test_step") != null);
+    try std.testing.expect(std.mem.indexOf(u8, timeline, "db_get") != null);
 }
 
 // ============================================================================
-// Error Tests
+// Error & Response Tests
 // ============================================================================
 
 test "error: ErrorCode constants" {
-    try std.testing.expectEqual(zerver.ErrorCode.InvalidInput, 400);
-    try std.testing.expectEqual(zerver.ErrorCode.Unauthorized, 401);
-    try std.testing.expectEqual(zerver.ErrorCode.Forbidden, 403);
-    try std.testing.expectEqual(zerver.ErrorCode.NotFound, 404);
-    try std.testing.expectEqual(zerver.ErrorCode.InternalError, 500);
+    try std.testing.expectEqual(@as(u16, 400), zerver.ErrorCode.InvalidInput);
+    try std.testing.expectEqual(@as(u16, 401), zerver.ErrorCode.Unauthorized);
+    try std.testing.expectEqual(@as(u16, 403), zerver.ErrorCode.Forbidden);
+    try std.testing.expectEqual(@as(u16, 404), zerver.ErrorCode.NotFound);
+    try std.testing.expectEqual(@as(u16, 500), zerver.ErrorCode.InternalError);
 }
-
-// ============================================================================
-// Response Tests
-// ============================================================================
 
 test "response: creation" {
     const resp = zerver.Response{
         .status = 200,
-        .body = "Hello, World!",
+        .body = .{ .complete = "Hello, World!" },
     };
-
-    try std.testing.expectEqual(resp.status, 200);
-    try std.testing.expectEqualStrings(resp.body, "Hello, World!");
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqualStrings("Hello, World!", resp.body.complete);
 }
 
-test "response: 404 error response" {
-    const resp = zerver.Response{
-        .status = 404,
-        .body = "Not Found",
-    };
-
-    try std.testing.expectEqual(resp.status, 404);
+fn okStep(ctx: *zerver.CtxBase) anyerror!zerver.Decision {
+    return ctx.textResponse(zerver.HttpStatus.ok, "ok");
 }
 
-// ============================================================================
-// Helper Tests
-// ============================================================================
-
-test "helpers: continue_" {
-    const dec = zerver.continue_();
-    try std.testing.expect(dec == .Continue);
+fn testOnError(ctx: *zerver.CtxBase) anyerror!zerver.Decision {
+    const status = if (ctx.lastError()) |err| err.kind else zerver.HttpStatus.internal_server_error;
+    return ctx.textResponse(status, "error");
 }
 
-test "helpers: done" {
-    const dec = zerver.done(.{ .status = 201, .body = "Created" });
-    try std.testing.expect(dec == .Done);
-    try std.testing.expectEqual(dec.Done.status, 201);
+test "server: 404 omits X-Zerver-Trace when trace_mode=.always and emit_trace_header=false" {
+    var srv = try zerver.Server.init(std.testing.allocator, .{
+        .addr = .{ .ip = .{ 127, 0, 0, 1 }, .port = 0 },
+        .on_error = testOnError,
+        .trace_mode = .always,
+        .emit_trace_header = false,
+    }, dummy_effect_handler);
+    defer srv.deinit();
+
+    const steps = [_]zerver.Step{zerver.step("ok", okStep)};
+    try srv.addRoute(.GET, "/exists", .{ .steps = &steps });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const req_bytes = "GET /does-not-exist HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    const result = try srv.handleRequest(req_bytes, arena.allocator());
+    const resp_bytes = result.complete;
+
+    try std.testing.expect(std.mem.indexOf(u8, resp_bytes, "404 Not Found") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp_bytes, "X-Zerver-Trace") == null);
 }
 
-test "helpers: fail" {
-    const dec = zerver.fail(500, "server", "crashed");
-    try std.testing.expect(dec == .Fail);
-    try std.testing.expectEqual(dec.Fail.kind, 500);
+fn runTestServer(srv: *zerver.Server) void {
+    srv.listen() catch {};
 }
 
-// ============================================================================
-// Integration Tests
-// ============================================================================
+test "server: idle keep-alive client times out and Server.stop exits promptly" {
+    const io = zerver.runtime_io.io();
 
-test "integration: ctx and slots together" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    var srv = try zerver.Server.init(std.testing.allocator, .{
+        .addr = .{ .ip = .{ 127, 0, 0, 1 }, .port = 0 },
+        .on_error = testOnError,
+        .worker_count = 2,
+        .max_connections = 8,
+        .keep_alive_timeout_ms = 120,
+    }, dummy_effect_handler);
+    defer srv.deinit();
 
-    var ctx = try zerver.CtxBase.init(allocator);
-    defer ctx.deinit();
+    const steps = [_]zerver.Step{zerver.step("ok", okStep)};
+    try srv.addRoute(.GET, "/ping", .{ .steps = &steps });
 
-    // Simulate a request flow
-    try ctx.params.put("todo_id", "42");
-    try ctx.slotPutString(0, "todo:42");
-    try ctx.slotPutString(1, "{\"id\":\"42\",\"title\":\"test\"}");
+    const server_thread = try std.Thread.spawn(.{}, runTestServer, .{&srv});
 
-    try std.testing.expectEqualStrings(ctx.param("todo_id").?, "42");
-    try std.testing.expectEqualStrings(ctx.slotGetString(0).?, "todo:42");
-    try std.testing.expectEqualStrings(ctx.slotGetString(1).?, "{\"id\":\"42\",\"title\":\"test\"}");
-}
+    // Wait for server to bind ephemeral port.
+    var port: u16 = 0;
+    var wait_attempts: usize = 0;
+    while (wait_attempts < 200) : (wait_attempts += 1) {
+        port = srv.boundPort();
+        if (port != 0) break;
+        zerver.runtime_io.sleepMs(5);
+    }
+    try std.testing.expect(port != 0);
 
-test "integration: effect lifecycle" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
+    const addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
 
-    // Create an effect
-    const effect = zerver.Effect{
-        .db_get = .{
-            .key = "user:100",
-            .token = 5,
-            .timeout_ms = 1000,
-            .retry = .{
-                .max = 3,
-                .initial_backoff_ms = 50,
-                .max_backoff_ms = 5000,
-                .jitter_enabled = false,
-            },
-            .required = true,
-        },
-    };
+    // (a) Send one real keep-alive request (must get 200 OK).
+    {
+        const idle_client = try addr.connect(io, .{ .mode = .stream });
+        defer idle_client.close(io);
 
-    // Verify effect properties
-    try std.testing.expect(effect == .db_get);
-    try std.testing.expectEqual(effect.db_get.retry.max, 3);
-    try std.testing.expectEqual(effect.db_get.timeout_ms, 1000);
+        var write_buf: [256]u8 = undefined;
+        var writer = idle_client.writer(io, &write_buf);
+        try writer.interface.writeAll("GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+        try writer.interface.flush();
+
+        var resp_buf: [512]u8 = undefined;
+        var reader = idle_client.reader(io, &resp_buf);
+        const first_bytes = try reader.interface.peekGreedy(1);
+        try std.testing.expect(std.mem.indexOf(u8, first_bytes, "200 OK") != null);
+        reader.interface.toss(first_bytes.len);
+
+        if (@import("builtin").os.tag != .windows) {
+            // Stay idle on the same keep-alive connection; server must time it out ~120ms later.
+            const t_idle_start = zerver.runtime_io.nowMs();
+            const idle_res = reader.interface.peekGreedy(1);
+            const t_idle_elapsed = zerver.runtime_io.nowMs() - t_idle_start;
+            if (idle_res) |extra| {
+                try std.testing.expectEqual(@as(usize, 0), extra.len);
+            } else |_| {}
+            try std.testing.expect(t_idle_elapsed >= 80 and t_idle_elapsed < 1500);
+        }
+    }
+
+    // (b) Verify Server.stop() exits promptly.
+    const t_stop_start = zerver.runtime_io.nowMs();
+    srv.stop();
+    server_thread.join();
+    const t_stop_elapsed = zerver.runtime_io.nowMs() - t_stop_start;
+    try std.testing.expect(t_stop_elapsed < 1500);
 }

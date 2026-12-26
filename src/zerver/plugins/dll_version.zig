@@ -3,6 +3,7 @@
 /// Manages lifecycle: Active -> Draining -> Retired
 
 const std = @import("std");
+const runtime_io = @import("../runtime/io.zig");
 const slog = @import("../observability/slog.zig");
 const DLL = @import("dll_loader.zig").DLL;
 
@@ -60,7 +61,7 @@ pub const DLLVersion = struct {
         const prev_state = self.state.swap(.Draining, .acq_rel);
 
         if (prev_state == .Active) {
-            const now = std.time.nanoTimestamp();
+            const now: i64 = @intCast(runtime_io.monotonicNs());
             self.drain_started_ns.store(now, .monotonic);
 
             const in_flight = self.in_flight.load(.monotonic);
@@ -86,8 +87,8 @@ pub const DLLVersion = struct {
         const drain_start = self.drain_started_ns.load(.monotonic);
         if (drain_start == 0) return null;
 
-        const now = std.time.nanoTimestamp();
-        const duration_ns = now - drain_start;
+        const now: i64 = @intCast(runtime_io.monotonicNs());
+        const duration_ns = if (now > drain_start) now - drain_start else 0;
         return @intCast(@divTrunc(duration_ns, std.time.ns_per_ms));
     }
 
@@ -142,10 +143,10 @@ pub const DLLVersion = struct {
     }
 
     fn releaseRequest(self: *DLLVersion) void {
-        const prev = self.in_flight.fetchSub(1, .monotonic);
+        const prev = self.in_flight.fetchSub(1, .acq_rel);
 
         // If we were draining and this was the last request, try to retire
-        if (prev == 1 and self.state.load(.monotonic) == .Draining) {
+        if (prev == 1 and self.state.load(.acquire) == .Draining) {
             _ = self.tryRetire();
         }
     }
@@ -169,7 +170,7 @@ pub const RequestHandle = struct {
 /// Manager for active and draining DLL versions
 pub const VersionManager = struct {
     allocator: std.mem.Allocator,
-    mutex: std.Thread.Mutex,
+    mutex: runtime_io.Mutex,
     active: ?*DLLVersion,
     draining: ?*DLLVersion,
     drain_timeout_ms: u64,

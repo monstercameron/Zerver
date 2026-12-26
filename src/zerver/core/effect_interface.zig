@@ -1,12 +1,12 @@
 // src/zerver/core/effect_interface.zig
-/// Minimal effect interface for breaking circular dependency
-/// Contains only Effect, EffectResult, and supporting types
-/// Does NOT import ctx.zig or types.zig
+/// Minimal effect interface for breaking circular dependency.
+/// Contains only Effect, EffectResult, and supporting types.
+/// Does NOT import ctx.zig or types.zig.
 
 const std = @import("std");
 const route_types = @import("../routes/types.zig");
 
-/// Re-export Header from routes/types.zig
+/// Re-export Header from routes/types.zig.
 pub const Header = route_types.Header;
 
 /// Common HTTP error codes (for convenience).
@@ -134,6 +134,14 @@ pub const Retry = struct {
     jitter_enabled: bool = false, // Add randomness to backoff
 };
 
+/// Execution options passed to custom effect handlers.
+pub const EffectExecOptions = struct {
+    timeout_ms: u32 = 1000,
+};
+
+/// Function pointer signature for custom or mock effect handlers.
+pub const EffectHandlerFn = *const fn (effect: *const Effect, opts: EffectExecOptions) anyerror!EffectResult;
+
 /// HTTP GET effect.
 pub const HttpGet = struct {
     url: []const u8,
@@ -206,16 +214,6 @@ pub const HttpTrace = struct {
     required: bool = true,
 };
 
-/// HTTP CONNECT effect.
-pub const HttpConnect = struct {
-    url: []const u8,
-    headers: []const Header = &.{},
-    token: u32,
-    timeout_ms: u32 = 1000,
-    retry: Retry = .{},
-    required: bool = true,
-};
-
 /// HTTP PATCH effect.
 pub const HttpPatch = struct {
     url: []const u8,
@@ -224,103 +222,6 @@ pub const HttpPatch = struct {
     token: u32,
     timeout_ms: u32 = 1000,
     retry: Retry = .{},
-    required: bool = true,
-};
-
-/// TCP connection effect - establishes a TCP connection.
-pub const TcpConnect = struct {
-    host: []const u8,
-    port: u16,
-    token: u32,
-    timeout_ms: u32 = 3000,
-    required: bool = true,
-    keep_alive: bool = true,
-    no_delay: bool = true,
-};
-
-/// TCP send effect - send data over established connection.
-pub const TcpSend = struct {
-    connection_token: u32,
-    data: []const u8,
-    token: u32,
-    timeout_ms: u32 = 1000,
-    required: bool = true,
-};
-
-/// TCP receive effect - receive data from established connection.
-pub const TcpReceive = struct {
-    connection_token: u32,
-    token: u32,
-    timeout_ms: u32 = 5000,
-    max_bytes: u32 = 65536,
-    required: bool = true,
-};
-
-/// TCP send-and-receive effect (most common pattern).
-pub const TcpSendReceive = struct {
-    connection_token: u32,
-    request: []const u8,
-    token: u32,
-    timeout_ms: u32 = 5000,
-    max_response_bytes: u32 = 65536,
-    required: bool = true,
-};
-
-/// TCP close effect - close established connection.
-pub const TcpClose = struct {
-    connection_token: u32,
-    token: u32,
-    required: bool = false,
-};
-
-/// gRPC unary call effect.
-pub const GrpcUnaryCall = struct {
-    endpoint: []const u8,
-    service: []const u8,
-    method: []const u8,
-    request_proto: []const u8,
-    token: u32,
-    timeout_ms: u32 = 5000,
-    required: bool = true,
-    metadata: []const Header = &.{},
-};
-
-/// gRPC server streaming call effect.
-pub const GrpcServerStream = struct {
-    endpoint: []const u8,
-    service: []const u8,
-    method: []const u8,
-    request_proto: []const u8,
-    token: u32,
-    timeout_ms: u32 = 30000,
-    required: bool = true,
-    metadata: []const Header = &.{},
-    max_messages: u32 = 1000,
-};
-
-/// WebSocket connect effect.
-pub const WebSocketConnect = struct {
-    url: []const u8,
-    token: u32,
-    timeout_ms: u32 = 5000,
-    required: bool = true,
-    headers: []const Header = &.{},
-};
-
-/// WebSocket send effect.
-pub const WebSocketSend = struct {
-    connection_token: u32,
-    message: []const u8,
-    token: u32,
-    timeout_ms: u32 = 1000,
-    required: bool = true,
-};
-
-/// WebSocket receive effect.
-pub const WebSocketReceive = struct {
-    connection_token: u32,
-    token: u32,
-    timeout_ms: u32 = 30000,
     required: bool = true,
 };
 
@@ -354,7 +255,7 @@ pub const DbDel = struct {
     idem: []const u8 = "",
 };
 
-/// Database query parameter - supports primitive types and slot references
+/// Database query parameter - supports primitive types and slot references.
 pub const DbParam = union(enum) {
     null: void,
     int: i64,
@@ -364,7 +265,7 @@ pub const DbParam = union(enum) {
     slot: u32, // Reference to slot value
 };
 
-/// Database QUERY effect - generic SQL execution with parameters
+/// Database QUERY effect - generic SQL execution with parameters.
 pub const DbQuery = struct {
     sql: []const u8, // SQL query with ? placeholders
     params: []const DbParam, // Parameters to bind
@@ -413,20 +314,6 @@ pub const ComputeTask = struct {
     cooperative_yield_interval_ms: u32 = 10, // Yield to other tasks every N ms
 };
 
-/// Accelerator task (GPU/TPU/etc.) routed to specialized queue.
-pub const AcceleratorTask = struct {
-    kernel: []const u8,
-    token: u32,
-    timeout_ms: u32 = 2000,
-    required: bool = true,
-    metadata: ?*const anyopaque = null,
-
-    // Accelerator Budget Management
-    compute_budget_ms: u32 = 0, // Estimated accelerator time budget (0 = unlimited)
-    priority: u8 = 128, // Task priority (0=highest, 255=lowest, 128=normal)
-    park_on_budget_exceeded: bool = true, // Park task if budget exceeded
-};
-
 /// Key-value cache read.
 pub const KvCacheGet = struct {
     key: []const u8,
@@ -453,7 +340,7 @@ pub const KvCacheDelete = struct {
     required: bool = false,
 };
 
-/// An Effect represents a request to perform I/O (HTTP, DB, etc.).
+/// An Effect represents a request to perform I/O (HTTP, DB, file, compute, cache).
 pub const Effect = union(enum) {
     http_get: HttpGet,
     http_head: HttpHead,
@@ -462,18 +349,7 @@ pub const Effect = union(enum) {
     http_delete: HttpDelete,
     http_options: HttpOptions,
     http_trace: HttpTrace,
-    http_connect: HttpConnect,
     http_patch: HttpPatch,
-    tcp_connect: TcpConnect,
-    tcp_send: TcpSend,
-    tcp_receive: TcpReceive,
-    tcp_send_receive: TcpSendReceive,
-    tcp_close: TcpClose,
-    grpc_unary_call: GrpcUnaryCall,
-    grpc_server_stream: GrpcServerStream,
-    websocket_connect: WebSocketConnect,
-    websocket_send: WebSocketSend,
-    websocket_receive: WebSocketReceive,
     db_get: DbGet,
     db_put: DbPut,
     db_del: DbDel,
@@ -482,8 +358,177 @@ pub const Effect = union(enum) {
     file_json_read: FileJsonRead,
     file_json_write: FileJsonWrite,
     compute_task: ComputeTask,
-    accelerator_task: AcceleratorTask,
     kv_cache_get: KvCacheGet,
     kv_cache_set: KvCacheSet,
     kv_cache_delete: KvCacheDelete,
+
+    /// Construct a database GET effect.
+    pub fn dbGet(token: u32, key: []const u8) Effect {
+        return .{ .db_get = .{
+            .key = key,
+            .token = token,
+            .required = true,
+        } };
+    }
+
+    /// Construct a database PUT effect.
+    pub fn dbPut(token: u32, key: []const u8, value: []const u8) Effect {
+        return .{ .db_put = .{
+            .key = key,
+            .value = value,
+            .token = token,
+            .required = true,
+        } };
+    }
+
+    /// Construct a database DELETE effect.
+    pub fn dbDel(token: u32, key: []const u8) Effect {
+        return .{ .db_del = .{
+            .key = key,
+            .token = token,
+            .required = true,
+        } };
+    }
+
+    /// Construct a parameterized SQL database QUERY effect.
+    pub fn dbQuery(token: u32, sql: []const u8, params: []const DbParam) Effect {
+        return .{ .db_query = .{
+            .sql = sql,
+            .params = params,
+            .token = token,
+            .required = true,
+        } };
+    }
+
+    /// Construct a database SCAN effect.
+    pub fn dbScan(token: u32, prefix: []const u8) Effect {
+        return .{ .db_scan = .{
+            .prefix = prefix,
+            .token = token,
+            .required = true,
+        } };
+    }
+
+    /// Construct an HTTP GET effect.
+    pub fn httpGet(token: u32, url: []const u8) Effect {
+        return .{ .http_get = .{
+            .url = url,
+            .token = token,
+            .required = true,
+        } };
+    }
+
+    /// Construct an HTTP POST effect.
+    pub fn httpPost(token: u32, url: []const u8, body: []const u8) Effect {
+        return .{ .http_post = .{
+            .url = url,
+            .body = body,
+            .token = token,
+            .required = true,
+        } };
+    }
+
+    /// Construct an HTTP PUT effect.
+    pub fn httpPut(token: u32, url: []const u8, body: []const u8) Effect {
+        return .{ .http_put = .{
+            .url = url,
+            .body = body,
+            .token = token,
+            .required = true,
+        } };
+    }
+
+    /// Construct an HTTP DELETE effect.
+    pub fn httpDelete(token: u32, url: []const u8) Effect {
+        return .{ .http_delete = .{
+            .url = url,
+            .token = token,
+            .required = true,
+        } };
+    }
+
+    /// Construct an HTTP PATCH effect.
+    pub fn httpPatch(token: u32, url: []const u8, body: []const u8) Effect {
+        return .{ .http_patch = .{
+            .url = url,
+            .body = body,
+            .token = token,
+            .required = true,
+        } };
+    }
+
+    /// Construct an HTTP HEAD effect.
+    pub fn httpHead(token: u32, url: []const u8) Effect {
+        return .{ .http_head = .{
+            .url = url,
+            .token = token,
+            .required = true,
+        } };
+    }
+
+    /// Construct an HTTP OPTIONS effect.
+    pub fn httpOptions(token: u32, url: []const u8) Effect {
+        return .{ .http_options = .{
+            .url = url,
+            .token = token,
+            .required = true,
+        } };
+    }
+
+    /// Construct a JSON file read effect.
+    pub fn fileJsonRead(token: u32, path: []const u8) Effect {
+        return .{ .file_json_read = .{
+            .path = path,
+            .token = token,
+            .required = true,
+        } };
+    }
+
+    /// Construct a JSON file write effect.
+    pub fn fileJsonWrite(token: u32, path: []const u8, data: []const u8) Effect {
+        return .{ .file_json_write = .{
+            .path = path,
+            .data = data,
+            .token = token,
+            .required = true,
+        } };
+    }
+
+    /// Construct a compute task effect.
+    pub fn computeTask(token: u32, operation: []const u8) Effect {
+        return .{ .compute_task = .{
+            .operation = operation,
+            .token = token,
+            .required = true,
+        } };
+    }
+
+    /// Construct a KV cache GET effect.
+    pub fn kvCacheGet(token: u32, key: []const u8) Effect {
+        return .{ .kv_cache_get = .{
+            .key = key,
+            .token = token,
+            .required = true,
+        } };
+    }
+
+    /// Construct a KV cache SET effect.
+    pub fn kvCacheSet(token: u32, key: []const u8, value: []const u8, ttl_ms: u32) Effect {
+        return .{ .kv_cache_set = .{
+            .key = key,
+            .value = value,
+            .ttl_ms = ttl_ms,
+            .token = token,
+            .required = true,
+        } };
+    }
+
+    /// Construct a KV cache DELETE effect.
+    pub fn kvCacheDelete(token: u32, key: []const u8) Effect {
+        return .{ .kv_cache_delete = .{
+            .key = key,
+            .token = token,
+            .required = true,
+        } };
+    }
 };

@@ -213,6 +213,7 @@ pub const WebSocketMessageType = enum {
 
 /// HTTP request builder with fluent interface
 pub const HttpRequestBuilder = struct {
+    allocator: std.mem.Allocator,
     url: []const u8,
     method: HttpMethod = .GET,
     body: []const u8 = "",
@@ -223,8 +224,9 @@ pub const HttpRequestBuilder = struct {
 
     pub fn init(allocator: std.mem.Allocator, url: []const u8) HttpRequestBuilder {
         return .{
+            .allocator = allocator,
             .url = url,
-            .headers = std.ArrayList(types.Header).init(allocator),
+            .headers = .empty,
         };
     }
 
@@ -239,13 +241,13 @@ pub const HttpRequestBuilder = struct {
     }
 
     pub fn withHeader(self: *HttpRequestBuilder, name: []const u8, value: []const u8) !*HttpRequestBuilder {
-        try self.headers.append(.{ .name = name, .value = value });
+        try self.headers.append(self.allocator, .{ .name = name, .value = value });
         return self;
     }
 
     pub fn withJsonBody(self: *HttpRequestBuilder, body: []const u8) !*HttpRequestBuilder {
         self.body = body;
-        try self.headers.append(.{ .name = "Content-Type", .value = "application/json" });
+        try self.headers.append(self.allocator, .{ .name = "Content-Type", .value = "application/json" });
         return self;
     }
 
@@ -265,7 +267,7 @@ pub const HttpRequestBuilder = struct {
     }
 
     pub fn build(self: *HttpRequestBuilder, token: u32) !types.Effect {
-        const headers = try self.headers.toOwnedSlice();
+        const headers = try self.headers.toOwnedSlice(self.allocator);
 
         return switch (self.method) {
             .GET => types.Effect{ .http_get = .{

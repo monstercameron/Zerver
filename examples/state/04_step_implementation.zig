@@ -42,7 +42,7 @@ pub fn step_load_from_db(ctx: *zerver.CtxBase) !zerver.Decision {
     // In the full implementation, this would:
     // 1. Read the TodoId from the slot
     // 2. Create a DbGet effect
-    // 3. Return .Need with the effect and resume function
+    // 3. Return .need with the effect and resume function
 
     slog.infof("Would load todo from database", .{});
     return .Continue;

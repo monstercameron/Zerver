@@ -1,9 +1,9 @@
 // tests/unit/bootstrap_init_test.zig
 const std = @import("std");
 const helpers = @import("bootstrap_helpers");
-const runtime_config = @import("runtime_config");
+const ObservabilityConfig = std.meta.Child(@typeInfo(@TypeOf(helpers.detectTempoEndpoint)).@"fn".param_types[1].?);
 
-fn makeObservabilityConfig() runtime_config.ObservabilityConfig {
+fn makeObservabilityConfig() ObservabilityConfig {
     return .{
         .otlp_endpoint = "",
         .otlp_headers = "",

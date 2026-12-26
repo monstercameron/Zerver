@@ -115,13 +115,13 @@ pub const DLL = struct {
 
     /// Decrement reference count and unload if zero
     pub fn release(self: *DLL) void {
-        const prev = self.ref_count.fetchSub(1, .monotonic);
+        // Use acq_rel so all prior in-flight accesses happen-before unloading the library.
+        const prev = self.ref_count.fetchSub(1, .acq_rel);
         slog.debug("DLL released", &.{
             slog.Attr.string("path", self.path),
-            slog.Attr.int("ref_count", prev - 1),
+            slog.Attr.int("ref_count", @intCast(prev - 1)),
         });
 
-        // TODO: Lifecycle: ensure no in-flight calls; call featureShutdown() before unloading; coordinate with hot-reload orchestrator.
         if (prev == 1) {
             self.unload();
         }
@@ -133,7 +133,8 @@ pub const DLL = struct {
             slog.Attr.string("path", self.path),
         });
 
-        // TODO: Call featureShutdown() before closing handle to allow plugin cleanup; handle failures robustly.
+        // Allow plugin to release its own resources before unmapping the library.
+        self.featureShutdown();
         self.handle.close();
         self.allocator.free(self.path);
         self.allocator.destroy(self);
@@ -224,20 +225,24 @@ const PosixHandle = struct {
 const WindowsHandle = struct {
     handle: std.os.windows.HMODULE,
 
+    extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.winapi) ?std.os.windows.HMODULE;
+    extern "kernel32" fn FreeLibrary(hLibModule: std.os.windows.HMODULE) callconv(.winapi) std.os.windows.BOOL;
+    extern "kernel32" fn GetProcAddress(hModule: std.os.windows.HMODULE, lpProcName: [*:0]const u8) callconv(.winapi) ?std.os.windows.FARPROC;
+
     fn open(path: []const u8) !WindowsHandle {
         const windows = std.os.windows;
 
-        // Convert UTF-8 path to UTF-16LE for Windows API
-        const path_w = try std.unicode.utf8ToUtf16LeWithNull(std.heap.page_allocator, path);
+        // Convert UTF-8 path to null-terminated UTF-16LE for Windows API
+        const path_w = try std.unicode.utf8ToUtf16LeAllocZ(std.heap.page_allocator, path);
         defer std.heap.page_allocator.free(path_w);
 
         // Load the DLL using LoadLibraryW
-        const handle = windows.kernel32.LoadLibraryW(path_w.ptr) orelse {
-            const err = windows.kernel32.GetLastError();
+        const handle = LoadLibraryW(path_w.ptr) orelse {
+            const err = windows.GetLastError();
 
             slog.err("Failed to load DLL", &.{
                 slog.Attr.string("path", path),
-                slog.Attr.int("error_code", @intFromEnum(err)),
+                slog.Attr.int("error_code", @intCast(@backingInt(err))),
             });
 
             return error.DLLLoadFailed;
@@ -247,19 +252,18 @@ const WindowsHandle = struct {
     }
 
     fn close(self: WindowsHandle) void {
-        const windows = std.os.windows;
-        _ = windows.kernel32.FreeLibrary(self.handle);
+        _ = FreeLibrary(self.handle);
     }
 
     fn lookup(self: WindowsHandle, comptime T: type, name: [:0]const u8) !T {
         const windows = std.os.windows;
 
-        const symbol = windows.kernel32.GetProcAddress(self.handle, name.ptr) orelse {
-            const err = windows.kernel32.GetLastError();
+        const symbol = GetProcAddress(self.handle, name.ptr) orelse {
+            const err = windows.GetLastError();
 
             slog.warn("Failed to lookup symbol", &.{
                 slog.Attr.string("symbol", name),
-                slog.Attr.int("error_code", @intFromEnum(err)),
+                slog.Attr.int("error_code", @intCast(@backingInt(err))),
             });
 
             return error.SymbolNotFound;

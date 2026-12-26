@@ -20,7 +20,7 @@ pub const TestServer = struct {
 
     pub fn init(allocator: std.mem.Allocator) !TestServer {
         const effect_handler = struct {
-            fn handle(_: *const zerver.Effect, _: u32) anyerror!zerver.executor.EffectResult {
+            fn handle(_: *const zerver.Effect, _: zerver.EffectExecOptions) anyerror!zerver.EffectResult {
                 const empty = [_]u8{};
                 return .{ .success = .{ .bytes = empty[0..], .allocator = null } };
             }
@@ -105,7 +105,7 @@ pub const TestServer = struct {
 };
 
 pub fn withServer(test_fn: anytype) !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

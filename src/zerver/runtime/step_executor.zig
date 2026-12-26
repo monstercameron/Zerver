@@ -20,6 +20,7 @@ const telemetry = @import("../observability/telemetry.zig");
 const effectors = @import("reactor/effectors.zig");
 const libuv = @import("reactor/libuv.zig");
 const slog = @import("../observability/slog.zig");
+const runtime_io = @import("io.zig");
 
 pub const ExecutionError = error{
     StepExecutionFailed,
@@ -82,12 +83,12 @@ fn executeNextStep(
         telem.stepStart(ctx.layer, current_step.name);
     }
 
-    const start_ms = std.time.milliTimestamp();
+    const start_ms = runtime_io.nowMs();
 
     // Execute step function
     const decision = current_step.call(ctx.request_ctx) catch |err| {
-        const end_ms = std.time.milliTimestamp();
-        const duration = @as(u64, @intCast(end_ms - start_ms));
+        const end_ms = runtime_io.nowMs();
+        const duration = @as(u64, @intCast(@max(0, end_ms - start_ms)));
 
         slog.err("step_execution_failed", &.{
             slog.Attr.string("step", current_step.name),
@@ -106,8 +107,8 @@ fn executeNextStep(
         return;
     };
 
-    const end_ms = std.time.milliTimestamp();
-    const duration = @as(u64, @intCast(end_ms - start_ms));
+    const end_ms = runtime_io.nowMs();
+    const duration = @as(u64, @intCast(@max(0, end_ms - start_ms)));
 
     // Handle decision
     try handleDecision(ctx, decision, current_step.name, duration, dispatcher, effector_context);
@@ -257,7 +258,7 @@ fn executeEffectsAsync(
             .required = required,
             .kind = kind,
             .effect_seq = effect_seq,
-            .start_ms = std.time.milliTimestamp(),
+            .start_ms = runtime_io.nowMs(),
         };
 
         // Submit to libuv thread pool
@@ -306,8 +307,8 @@ fn effectWorkCallback(work: *libuv.Work) void {
 fn effectAfterWorkCallback(work: *libuv.Work, status: c_int) void {
     const work_ctx: *EffectWork = @ptrCast(@alignCast(work.getUserData().?));
     const ctx = work_ctx.ctx;
-    const end_ms = std.time.milliTimestamp();
-    const duration = @as(u64, @intCast(end_ms - work_ctx.start_ms));
+    const end_ms = runtime_io.nowMs();
+    const duration = @as(u64, @intCast(@max(0, end_ms - work_ctx.start_ms)));
 
     slog.debug("effect_completed_async", &.{
         slog.Attr.string("kind", work_ctx.kind),
@@ -374,100 +375,6 @@ fn effectAfterWorkCallback(work: *libuv.Work, status: c_int) void {
     }
 
     work_ctx.ctx.allocator.destroy(work_ctx);
-}
-
-/// Execute effects blocking (Phase 1 - synchronous execution)
-/// DEPRECATED: Use executeEffectsAsync for non-blocking execution
-fn executeEffectsBlocking(
-    ctx: *step_context.StepExecutionContext,
-    need: types.Need,
-    dispatcher: *effectors.EffectDispatcher,
-    effector_context: effectors.Context,
-) !void {
-    // For each effect, execute synchronously
-    for (need.effects) |effect| {
-        const token = getEffectToken(effect);
-        const required = isEffectRequired(effect);
-
-        // Get effect kind for telemetry
-        const kind = getEffectKind(effect);
-
-        // Emit telemetry
-        var effect_seq: usize = 0;
-        if (ctx.telemetry_ctx) |telem| {
-            effect_seq = telem.effectStart(.{
-                .kind = kind,
-                .token = token,
-                .required = required,
-                .mode = need.mode,
-                .join = need.join,
-                .timeout_ms = getEffectTimeout(effect),
-                .target = getEffectTarget(effect),
-                .need_sequence = ctx.need_sequence,
-            });
-        }
-
-        const start_ms = std.time.milliTimestamp();
-
-        // Execute effect via dispatcher
-        const result = blk: {
-            const res = dispatcher.dispatch(effect, effector_context) catch |err| {
-                slog.err("effect_execution_failed", &.{
-                    slog.Attr.string("kind", kind),
-                    slog.Attr.uint("token", token),
-                    slog.Attr.string("error", @errorName(err)),
-                });
-
-                break :blk types.EffectResult{ .failure = .{
-                    .kind = types.ErrorCode.InternalError,
-                    .ctx = .{ .what = "effect", .key = "execution_failed" },
-                } };
-            };
-            break :blk res;
-        };
-
-        const end_ms = std.time.milliTimestamp();
-        const duration = @as(u64, @intCast(end_ms - start_ms));
-
-        // Record result
-        try ctx.recordEffectCompletion(token, result, required);
-
-        // Emit telemetry
-        if (ctx.telemetry_ctx) |telem| {
-            const success = result == .success;
-            const error_ctx = if (result == .failure) result.failure.ctx else null;
-
-            telem.effectEnd(.{
-                .sequence = effect_seq,
-                .need_sequence = ctx.need_sequence,
-                .kind = kind,
-                .token = token,
-                .required = required,
-                .success = success,
-                .bytes_len = if (result == .success and result.success == .bytes) result.success.bytes.len else null,
-                .error_ctx = error_ctx,
-            });
-        }
-
-        slog.debug("effect_completed", &.{
-            slog.Attr.string("kind", kind),
-            slog.Attr.uint("token", token),
-            slog.Attr.bool("success", result == .success),
-            slog.Attr.uint("duration_ms", duration),
-        });
-    }
-
-    // All effects complete - check if ready to resume
-    if (ctx.readyToResume()) {
-        ctx.markReadyForResume();
-
-        // If there's a continuation, it will be executed when re-queued
-        // Otherwise, advance to next step
-        if (need.continuation == null) {
-            ctx.advanceStep();
-            ctx.state = .ready;
-        }
-    }
 }
 
 /// Execute continuation after effects complete
@@ -537,18 +444,17 @@ fn getEffectTarget(effect: types.Effect) []const u8 {
         .http_head => |e| e.url,
         .http_options => |e| e.url,
         .http_trace => |e| e.url,
-        .http_connect => |e| e.url,
         .http_patch => |e| e.url,
-        .tcp_connect => |e| e.host,
-        .tcp_send_receive => |e| e.request,
-        .grpc_unary_call => |e| e.endpoint,
-        .grpc_server_stream => |e| e.endpoint,
-        .websocket_connect => |e| e.url,
         .db_get => |e| e.key,
+        .db_put => |e| e.key,
         .db_del => |e| e.key,
+        .db_scan => |e| e.prefix,
+        .db_query => |e| e.sql,
         .file_json_read => |e| e.path,
         .file_json_write => |e| e.path,
         .compute_task => |e| e.operation,
-        else => "",
+        .kv_cache_get => |e| e.key,
+        .kv_cache_set => |e| e.key,
+        .kv_cache_delete => |e| e.key,
     };
 }

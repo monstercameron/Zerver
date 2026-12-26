@@ -118,7 +118,7 @@ pub fn rate_limit_check(ctx: *zerver.CtxBase) !zerver.Decision {
     const client_ip = ctx.clientIpText();
     _ = client_ip; // Would use this as the rate limit key
 
-    const now = std.time.milliTimestamp();
+    const now = zerver.runtime_io.nowMs();
 
     // Simple rate limit: 60 requests per minute
     const limit_data: RateLimitData = .{

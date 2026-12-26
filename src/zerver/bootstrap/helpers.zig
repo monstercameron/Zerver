@@ -2,7 +2,8 @@
 /// Bootstrap helper utilities extracted for testing
 const std = @import("std");
 const slog = @import("../observability/slog.zig");
-const runtime_config = @import("runtime_config");
+const runtime_config = @import("../runtime/config.zig");
+const runtime_io = @import("../runtime/io.zig");
 
 pub fn parseIpv4Host(host: []const u8) ![4]u8 {
     var parts = std.mem.splitScalar(u8, host, '.');
@@ -57,22 +58,28 @@ pub fn detectTempoEndpoint(
         return null;
     };
 
-    const address = std.net.Address.initIp4(host_ip, observability.autodetect_port);
+    const io = runtime_io.io();
+    const address = std.Io.net.IpAddress{
+        .ip4 = .{
+            .bytes = host_ip,
+            .port = observability.autodetect_port,
+        },
+    };
     const max_attempts: u32 = 5;
 
     var attempt: u32 = 0;
     while (attempt < max_attempts) : (attempt += 1) {
-        var stream = std.net.tcpConnectToAddress(address) catch |err| {
+        const stream = address.connect(io, .{ .mode = .stream }) catch |err| {
             slog.debug("tempo_detect_connection_error", &.{
                 slog.Attr.string("error", @errorName(err)),
                 slog.Attr.uint("attempt", attempt + 1),
                 slog.Attr.string("host", observability.autodetect_host),
                 slog.Attr.int("port", @as(i64, @intCast(observability.autodetect_port))),
             });
-            std.Thread.sleep(tempoDetectBackoff(attempt));
+            runtime_io.sleepNs(tempoDetectBackoff(attempt));
             continue;
         };
-        stream.close();
+        stream.close(io);
 
         const scheme = if (observability.autodetect_scheme.len == 0)
             "http"

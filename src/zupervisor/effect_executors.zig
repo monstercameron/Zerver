@@ -1,24 +1,29 @@
 // src/zupervisor/effect_executors.zig
-/// Real effect executors for HTTP, database, and compute operations
-/// Replaces the stub implementations in EffectorTable
+/// Real effect executors for HTTP, database, and compute operations.
+/// Operates directly on canonical `zerver` types (`CtxBase`, `Effect`, `EffectResult`, `security`).
 
 const std = @import("std");
 const zerver = @import("zerver");
 const slog = zerver.slog;
-const slot_effect = @import("slot_effect.zig");
+const security = zerver.security;
 const db = zerver.sql.db;
 const sqlite_driver_mod = zerver.sql.dialects.sqlite.driver;
 
-/// HTTP effect executor using standard library HTTP client
+const DEFAULT_DB_NAMESPACE = "default";
+
+/// HTTP effect executor using standard library HTTP client with SSRF protection.
 pub const HttpEffectExecutor = struct {
     allocator: std.mem.Allocator,
     client: std.http.Client,
-    security_policy: slot_effect.HttpSecurityPolicy,
+    security_policy: security.HttpSecurityPolicy,
 
     pub fn init(allocator: std.mem.Allocator) HttpEffectExecutor {
         return .{
             .allocator = allocator,
-            .client = std.http.Client{ .allocator = allocator },
+            .client = std.http.Client{
+                .allocator = allocator,
+                .io = zerver.runtime_io.io(),
+            },
             .security_policy = .{},
         };
     }
@@ -27,76 +32,71 @@ pub const HttpEffectExecutor = struct {
         self.client.deinit();
     }
 
-    pub fn execute(
+    pub fn fetch(
         self: *HttpEffectExecutor,
-        ctx: *slot_effect.CtxBase,
-        effect: slot_effect.HttpCallEffect,
-    ) !void {
-        // Validate security policy
-        try slot_effect.validateHttpEffect(effect, self.security_policy);
+        allocator: std.mem.Allocator,
+        method: std.http.Method,
+        url: []const u8,
+        headers: []const zerver.Header,
+        payload: ?[]const u8,
+    ) ![]u8 {
+        try security.validateHttpUrl(url, self.security_policy);
 
-        // Parse URI
-        const uri = try std.Uri.parse(effect.url);
+        const uri = try std.Uri.parse(url);
 
-        // Prepare fetch options
-        const method: std.http.Method = switch (effect.method) {
-            .GET => .GET,
-            .POST => .POST,
-            .PUT => .PUT,
-            .DELETE => .DELETE,
-            .PATCH => .PATCH,
-            .OPTIONS => .OPTIONS,
-            .HEAD => .HEAD,
-        };
+        const extra_headers = try self.allocator.alloc(std.http.Header, headers.len);
+        defer self.allocator.free(extra_headers);
+        for (headers, 0..) |h, i| {
+            extra_headers[i] = .{ .name = h.name, .value = h.value };
+        }
 
-        // Make HTTP request using fetch
-        // Note: effect.headers are not used in this simplified implementation
-        // Note: In Zig 0.15.1, fetch() without response_writer returns status only
-        // For now, we'll store an empty response body as a simplified implementation
-        const result = try self.client.fetch(.{
+        var body_writer = std.Io.Writer.Allocating.init(allocator);
+        errdefer body_writer.deinit();
+
+        _ = try self.client.fetch(.{
             .location = .{ .uri = uri },
             .method = method,
-            .payload = effect.body,
+            .payload = payload,
+            .extra_headers = extra_headers,
+            .response_writer = &body_writer.writer,
         });
 
-        // For now, allocate empty response body
-        // TODO: Implement proper response body reading in future
-        const response_body = try ctx.allocator.dupe(u8, "");
+        const bytes = try body_writer.toOwnedSlice();
+        errdefer allocator.free(bytes);
 
-        // Store response in result slot
-        const response_data = try ctx.allocator.create(HttpResponseData);
-        response_data.* = .{
-            .status = @intFromEnum(result.status),
-            .body = response_body,
-        };
-
-        // Store in the slot specified by the effect
-        const slot_id = try std.fmt.allocPrint(ctx.allocator, "{d}", .{effect.result_slot});
-        defer ctx.allocator.free(slot_id);
-        try ctx.slots.put(slot_id, @ptrCast(response_data));
+        if (bytes.len > self.security_policy.max_response_size) {
+            return error.ResponseTooLarge;
+        }
+        return bytes;
     }
 
-    const HttpResponseData = struct {
-        status: u16,
-        body: []const u8,
-        // TODO: Add headers support when implementing proper response body reading
-    };
+    pub fn executeToCtx(
+        self: *HttpEffectExecutor,
+        ctx: *zerver.CtxBase,
+        method: std.http.Method,
+        url: []const u8,
+        headers: []const zerver.Header,
+        payload: ?[]const u8,
+        token: u32,
+    ) !void {
+        const body = try self.fetch(ctx.allocator, method, url, headers, payload);
+        try ctx.slotPutString(token, body);
+    }
 };
 
-/// Database effect executor (SQLite-based)
+/// Database effect executor (SQLite-backed) with SQL safety policy enforcement.
 pub const DbEffectExecutor = struct {
     allocator: std.mem.Allocator,
     connection: db.Connection,
-    security_policy: slot_effect.SqlSecurityPolicy,
+    security_policy: security.SqlSecurityPolicy,
+    mutex: zerver.runtime_io.Mutex = .{},
 
     pub fn init(allocator: std.mem.Allocator, db_path: []const u8) !DbEffectExecutor {
-        // Determine connection target
         const target: db.ConnectTarget = if (std.mem.eql(u8, db_path, ":memory:"))
             .memory
         else
             .{ .path = db_path };
 
-        // Connect to database using db.openWithDriver
         var connection = try db.openWithDriver(&sqlite_driver_mod.driver, allocator, .{
             .target = target,
             .create_if_missing = true,
@@ -105,7 +105,6 @@ pub const DbEffectExecutor = struct {
         });
         errdefer connection.deinit();
 
-        // Initialize key-value table for get/put/delete operations
         try connection.exec(
             \\CREATE TABLE IF NOT EXISTS kv (
             \\  database TEXT NOT NULL,
@@ -126,343 +125,341 @@ pub const DbEffectExecutor = struct {
         self.connection.deinit();
     }
 
-    pub fn executeQuery(
-        self: *DbEffectExecutor,
-        ctx: *slot_effect.CtxBase,
-        effect: slot_effect.DbQueryEffect,
-    ) !void {
-        // Validate security policy
-        try slot_effect.validateSqlQuery(effect.query, effect.params, self.security_policy);
+    pub fn executeGetValue(self: *DbEffectExecutor, key: []const u8) !?[]u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
-        // Prepare statement
-        var stmt = try self.connection.prepare(effect.query);
+        var stmt = try self.connection.prepare(
+            "SELECT value FROM kv WHERE database = ? AND key = ?",
+        );
         defer stmt.deinit();
 
-        // Convert and bind parameters
+        try stmt.bind(1, .{ .text = DEFAULT_DB_NAMESPACE });
+        try stmt.bind(2, .{ .text = key });
+
+        if ((try stmt.step()) == .row) {
+            var value = try stmt.readColumn(0);
+            defer value.deinit(self.allocator);
+            return switch (value) {
+                .text => |t| try self.allocator.dupe(u8, t),
+                .null => try self.allocator.dupe(u8, ""),
+                else => try std.fmt.allocPrint(self.allocator, "{any}", .{value}),
+            };
+        }
+        return null;
+    }
+
+    pub fn executePutValue(self: *DbEffectExecutor, key: []const u8, value: []const u8) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var stmt = try self.connection.prepare(
+            "INSERT OR REPLACE INTO kv (database, key, value) VALUES (?, ?, ?)",
+        );
+        defer stmt.deinit();
+
+        try stmt.bind(1, .{ .text = DEFAULT_DB_NAMESPACE });
+        try stmt.bind(2, .{ .text = key });
+        try stmt.bind(3, .{ .text = value });
+        _ = try stmt.step();
+    }
+
+    pub fn executeDeleteValue(self: *DbEffectExecutor, key: []const u8) !bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var check = try self.connection.prepare(
+            "SELECT 1 FROM kv WHERE database = ? AND key = ?",
+        );
+        defer check.deinit();
+        try check.bind(1, .{ .text = DEFAULT_DB_NAMESPACE });
+        try check.bind(2, .{ .text = key });
+        if ((try check.step()) != .row) {
+            return false;
+        }
+
+        var stmt = try self.connection.prepare(
+            "DELETE FROM kv WHERE database = ? AND key = ?",
+        );
+        defer stmt.deinit();
+        try stmt.bind(1, .{ .text = DEFAULT_DB_NAMESPACE });
+        try stmt.bind(2, .{ .text = key });
+        _ = try stmt.step();
+        return true;
+    }
+
+    pub fn executeScanValues(self: *DbEffectExecutor, prefix: []const u8) ![]u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const like_pattern = try std.fmt.allocPrint(self.allocator, "{s}%", .{prefix});
+        defer self.allocator.free(like_pattern);
+
+        var stmt = try self.connection.prepare(
+            "SELECT key, value FROM kv WHERE database = ? AND key LIKE ? ORDER BY key ASC",
+        );
+        defer stmt.deinit();
+        try stmt.bind(1, .{ .text = DEFAULT_DB_NAMESPACE });
+        try stmt.bind(2, .{ .text = like_pattern });
+
+        var out = std.Io.Writer.Allocating.init(self.allocator);
+        errdefer out.deinit();
+        try out.writer.writeByte('[');
+
+        var first = true;
+        while ((try stmt.step()) == .row) {
+            var val_col = try stmt.readColumn(1);
+            defer val_col.deinit(self.allocator);
+            const text = switch (val_col) {
+                .text => |t| t,
+                else => continue,
+            };
+            if (!first) try out.writer.writeByte(',');
+            first = false;
+            try out.writer.writeAll(text);
+        }
+
+        try out.writer.writeByte(']');
+        return try out.toOwnedSlice();
+    }
+
+    pub fn executeQueryJson(
+        self: *DbEffectExecutor,
+        allocator: std.mem.Allocator,
+        effect: zerver.types.DbQuery,
+    ) ![]u8 {
+        try security.validateSqlQuery(effect.sql, effect.params.len, self.security_policy);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var stmt = try self.connection.prepare(effect.sql);
+        defer stmt.deinit();
+
         if (effect.params.len > 0) {
-            const bind_values = try ctx.allocator.alloc(db.BindValue, effect.params.len);
-            defer ctx.allocator.free(bind_values);
+            const bind_values = try allocator.alloc(db.BindValue, effect.params.len);
+            defer allocator.free(bind_values);
 
             for (effect.params, 0..) |param, i| {
                 bind_values[i] = switch (param) {
-                    .string => |s| .{ .text = s },
+                    .text => |s| .{ .text = s },
                     .int => |n| .{ .integer = n },
                     .float => |f| .{ .float = f },
-                    .bool => |b| .{ .integer = if (b) 1 else 0 },
+                    .blob => |b| .{ .blob = b },
                     .null => .{ .null = {} },
+                    .slot => .{ .null = {} },
                 };
             }
 
             try stmt.bindAll(bind_values);
         }
 
-        // Execute and collect results
-        var rows = std.ArrayList(DbRow){};
-        errdefer {
-            for (rows.items) |*row| {
-                row.columns.deinit();
-            }
-            rows.deinit(ctx.allocator);
-        }
+        var out = std.Io.Writer.Allocating.init(allocator);
+        errdefer out.deinit();
+        try out.writer.writeByte('[');
 
+        var first_row = true;
         var iter = stmt.iterator();
         while (try iter.next()) |row_values| {
-            defer db.deinitRow(ctx.allocator, row_values);
+            defer db.deinitRow(self.allocator, row_values);
 
-            var row = DbRow{
-                .columns = std.StringHashMap([]const u8).init(ctx.allocator),
-            };
+            if (!first_row) try out.writer.writeByte(',');
+            first_row = false;
+            try out.writer.writeByte('{');
 
-            // Map column values by name
             const col_count = stmt.columnCount();
             for (0..col_count) |col_idx| {
+                if (col_idx > 0) try out.writer.writeByte(',');
                 const col_name = try stmt.columnName(col_idx);
-                const col_value = row_values[col_idx];
-
-                const value_str = switch (col_value) {
-                    .null => try ctx.allocator.dupe(u8, ""),
-                    .integer => |n| try std.fmt.allocPrint(ctx.allocator, "{d}", .{n}),
-                    .float => |f| try std.fmt.allocPrint(ctx.allocator, "{d}", .{f}),
-                    .text => |t| try ctx.allocator.dupe(u8, t),
-                    .blob => |b| try ctx.allocator.dupe(u8, b),
-                };
-
-                try row.columns.put(try ctx.allocator.dupe(u8, col_name), value_str);
+                try writeJsonString(&out.writer, col_name);
+                try out.writer.writeByte(':');
+                switch (row_values[col_idx]) {
+                    .null => try out.writer.writeAll("null"),
+                    .integer => |n| try out.writer.print("{d}", .{n}),
+                    .float => |f| try out.writer.print("{d}", .{f}),
+                    .text => |t| try writeJsonString(&out.writer, t),
+                    .blob => |b| try writeJsonString(&out.writer, b),
+                }
             }
-
-            try rows.append(ctx.allocator, row);
+            try out.writer.writeByte('}');
         }
 
-        // Store result
-        const result = try ctx.allocator.create(DbQueryResult);
-        result.* = .{
-            .rows_affected = rows.items.len,
-            .rows = rows,
-        };
+        try out.writer.writeByte(']');
+        return try out.toOwnedSlice();
+    }
 
-        try ctx.slots.put("__db_result", @ptrCast(result));
+    pub fn executeQuery(
+        self: *DbEffectExecutor,
+        ctx: *zerver.CtxBase,
+        effect: zerver.types.DbQuery,
+    ) !void {
+        const json = try self.executeQueryJson(ctx.allocator, effect);
+        try ctx.slotPutString(effect.token, json);
     }
 
     pub fn executeGet(
         self: *DbEffectExecutor,
-        ctx: *slot_effect.CtxBase,
-        effect: slot_effect.DbGetEffect,
+        ctx: *zerver.CtxBase,
+        effect: zerver.types.DbGet,
     ) !void {
-        // Query the key-value table
-        var stmt = try self.connection.prepare(
-            "SELECT value FROM kv WHERE database = ? AND key = ?"
-        );
-        defer stmt.deinit();
-
-        try stmt.bind(1, .{ .text = effect.database });
-        try stmt.bind(2, .{ .text = effect.key });
-
-        // Execute query
-        const step_result = try stmt.step();
-
-        if (step_result == .row) {
-            // Read value
-            const value = try stmt.readColumn(0);
-
-            const value_str = switch (value) {
-                .text => |t| try ctx.allocator.dupe(u8, t),
-                .null => try ctx.allocator.dupe(u8, ""),
-                else => try std.fmt.allocPrint(ctx.allocator, "{any}", .{value}),
-            };
-
-            // Store result in the specified slot
-            const slot_id = try std.fmt.allocPrint(ctx.allocator, "{d}", .{effect.result_slot});
-            defer ctx.allocator.free(slot_id);
-            try ctx.slots.put(slot_id, @ptrCast(value_str.ptr));
-        } else {
-            // Key not found - store empty string
-            const slot_id = try std.fmt.allocPrint(ctx.allocator, "{d}", .{effect.result_slot});
-            defer ctx.allocator.free(slot_id);
-            const empty_str = try ctx.allocator.dupe(u8, "");
-            try ctx.slots.put(slot_id, @ptrCast(empty_str.ptr));
-        }
+        const maybe = try self.executeGetValue(effect.key);
+        defer if (maybe) |v| self.allocator.free(v);
+        try ctx.slotPutString(effect.token, maybe orelse "");
     }
 
     pub fn executePut(
         self: *DbEffectExecutor,
-        ctx: *slot_effect.CtxBase,
-        effect: slot_effect.DbPutEffect,
+        ctx: *zerver.CtxBase,
+        effect: zerver.types.DbPut,
     ) !void {
-        // Insert or replace in key-value table
-        var stmt = try self.connection.prepare(
-            "INSERT OR REPLACE INTO kv (database, key, value) VALUES (?, ?, ?)"
-        );
-        defer stmt.deinit();
-
-        try stmt.bind(1, .{ .text = effect.database });
-        try stmt.bind(2, .{ .text = effect.key });
-        try stmt.bind(3, .{ .text = effect.value });
-
-        // Execute statement
-        const step_result = try stmt.step();
-        _ = step_result; // Should be .done
-
-        // Store success marker if result slot specified
-        if (effect.result_slot) |slot_num| {
-            const slot_id = try std.fmt.allocPrint(ctx.allocator, "{d}", .{slot_num});
-            defer ctx.allocator.free(slot_id);
-            const success = try ctx.allocator.create(bool);
-            success.* = true;
-            try ctx.slots.put(slot_id, @ptrCast(success));
-        }
+        try self.executePutValue(effect.key, effect.value);
+        try ctx.slotPutString(effect.token, effect.value);
     }
 
     pub fn executeDelete(
         self: *DbEffectExecutor,
-        ctx: *slot_effect.CtxBase,
-        effect: slot_effect.DbDelEffect,
+        ctx: *zerver.CtxBase,
+        effect: zerver.types.DbDel,
     ) !void {
-        // Delete from key-value table
-        var stmt = try self.connection.prepare(
-            "DELETE FROM kv WHERE database = ? AND key = ?"
-        );
-        defer stmt.deinit();
-
-        try stmt.bind(1, .{ .text = effect.database });
-        try stmt.bind(2, .{ .text = effect.key });
-
-        // Execute statement
-        const step_result = try stmt.step();
-        _ = step_result; // Should be .done
-
-        // Store success marker if result slot specified
-        if (effect.result_slot) |slot_num| {
-            const slot_id = try std.fmt.allocPrint(ctx.allocator, "{d}", .{slot_num});
-            defer ctx.allocator.free(slot_id);
-            const success = try ctx.allocator.create(bool);
-            success.* = true;
-            try ctx.slots.put(slot_id, @ptrCast(success));
-        }
+        const deleted = try self.executeDeleteValue(effect.key);
+        try ctx.slotPutString(effect.token, if (deleted) "deleted" else "not_found");
     }
 
-    const DbQueryResult = struct {
-        rows_affected: usize,
-        rows: std.ArrayList(DbRow),
-    };
-
-    const DbRow = struct {
-        columns: std.StringHashMap([]const u8),
-    };
+    pub fn executeScan(
+        self: *DbEffectExecutor,
+        ctx: *zerver.CtxBase,
+        effect: zerver.types.DbScan,
+    ) !void {
+        const list_json = try self.executeScanValues(effect.prefix);
+        defer self.allocator.free(list_json);
+        try ctx.slotPutString(effect.token, list_json);
+    }
 };
 
-/// Compute effect executor for CPU-intensive tasks
+/// Compute effect executor for CPU-intensive tasks (SHA-256 hash, ChaCha20-Poly1305 AEAD).
 pub const ComputeEffectExecutor = struct {
     allocator: std.mem.Allocator,
-    thread_pool: ?*std.Thread.Pool,
-    encryption_key: [32]u8, // ChaCha20-Poly1305 key
+    encryption_key: [32]u8,
 
     pub fn init(allocator: std.mem.Allocator) ComputeEffectExecutor {
-        // In production, load key from secure storage or env var
-        // For now, use a deterministic key (NOT secure for real use!)
         var key: [32]u8 = undefined;
-        @memset(&key, 0xAA); // Placeholder - replace with secure key management
-
+        @memset(&key, 0xAA);
         return .{
             .allocator = allocator,
-            .thread_pool = null,
             .encryption_key = key,
         };
     }
 
     pub fn deinit(self: *ComputeEffectExecutor) void {
-        if (self.thread_pool) |pool| {
-            pool.deinit();
-            self.allocator.destroy(pool);
+        _ = self;
+    }
+
+    pub fn executeOperation(
+        self: *ComputeEffectExecutor,
+        allocator: std.mem.Allocator,
+        operation: []const u8,
+    ) ![]u8 {
+        if (std.mem.startsWith(u8, operation, "hash:")) {
+            return try self.executeHash(allocator, operation["hash:".len..]);
+        } else if (std.mem.startsWith(u8, operation, "encrypt:")) {
+            return try self.executeEncrypt(allocator, operation["encrypt:".len..]);
+        } else if (std.mem.startsWith(u8, operation, "decrypt:")) {
+            return try self.executeDecrypt(allocator, operation["decrypt:".len..]);
+        } else if (std.mem.startsWith(u8, operation, "compress:")) {
+            return try std.fmt.allocPrint(allocator, "compress({s})", .{operation["compress:".len..]});
+        } else if (std.mem.startsWith(u8, operation, "decompress:")) {
+            return try std.fmt.allocPrint(allocator, "decompress({s})", .{operation["decompress:".len..]});
         }
+        return try self.executeHash(allocator, operation);
     }
 
     pub fn execute(
         self: *ComputeEffectExecutor,
-        ctx: *slot_effect.CtxBase,
-        effect: slot_effect.ComputeTask,
+        ctx: *zerver.CtxBase,
+        effect: zerver.types.ComputeTask,
     ) !void {
-        // Execute task synchronously for now
-        // In production, would use thread pool for parallel execution
-        const result = switch (effect.task_type) {
-            .hash => try self.executeHash(ctx.allocator, effect.input),
-            .encrypt => try self.executeEncrypt(ctx.allocator, effect.input),
-            .decrypt => try self.executeDecrypt(ctx.allocator, effect.input),
-            .compress => blk: {
-                // Future: implement with std.compress
-                const input = effect.input orelse "";
-                break :blk try std.fmt.allocPrint(ctx.allocator, "compress({s})", .{input});
-            },
-            .decompress => blk: {
-                // Future: implement with std.compress
-                const input = effect.input orelse "";
-                break :blk try std.fmt.allocPrint(ctx.allocator, "decompress({s})", .{input});
-            },
-        };
-
-        try ctx.slots.put("__compute_result", @as(*anyopaque, @ptrFromInt(@intFromPtr(result.ptr))));
+        const result = try self.executeOperation(ctx.allocator, effect.operation);
+        try ctx.slotPutString(effect.token, result);
     }
 
-    fn executeHash(self: *ComputeEffectExecutor, allocator: std.mem.Allocator, input: ?[]const u8) ![]const u8 {
+    fn executeHash(self: *ComputeEffectExecutor, allocator: std.mem.Allocator, data: []const u8) ![]u8 {
         _ = self;
-        const data = input orelse "";
-
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         hasher.update(data);
         var hash: [32]u8 = undefined;
         hasher.final(&hash);
 
-        // Format hash as hex string
         const hex_hash = try allocator.alloc(u8, 64);
         _ = try std.fmt.bufPrint(hex_hash, "{x}", .{hash});
         return hex_hash;
     }
 
-    fn executeEncrypt(self: *ComputeEffectExecutor, allocator: std.mem.Allocator, input: ?[]const u8) ![]const u8 {
-        const plaintext = input orelse "";
+    fn executeEncrypt(self: *ComputeEffectExecutor, allocator: std.mem.Allocator, plaintext: []const u8) ![]u8 {
         if (plaintext.len == 0) return try allocator.dupe(u8, "");
 
-        // ChaCha20-Poly1305 parameters
         const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 
-        // Generate random nonce (96 bits / 12 bytes)
         var nonce: [12]u8 = undefined;
-        std.crypto.random.bytes(&nonce);
+        zerver.runtime_io.io().random(&nonce);
 
-        // Allocate buffer for ciphertext + tag
-        // Format: nonce(12) || ciphertext(len) || tag(16)
         const encrypted_len = 12 + plaintext.len + 16;
         const encrypted = try allocator.alloc(u8, encrypted_len);
-        errdefer allocator.free(encrypted);
+        defer allocator.free(encrypted);
 
-        // Copy nonce to output
         @memcpy(encrypted[0..12], &nonce);
 
-        // Encrypt (ciphertext and tag are written inline)
         var tag: [16]u8 = undefined;
         ChaCha20Poly1305.encrypt(
             encrypted[12..][0..plaintext.len],
             &tag,
             plaintext,
-            "",  // No additional data
+            "",
             nonce,
-            self.encryption_key
+            self.encryption_key,
         );
 
-        // Copy tag to output
-        @memcpy(encrypted[12 + plaintext.len..][0..16], &tag);
+        @memcpy(encrypted[12 + plaintext.len ..][0..16], &tag);
 
-        // Return base64-encoded result for safe storage/transmission
         const encoded_len = std.base64.standard.Encoder.calcSize(encrypted_len);
         const encoded = try allocator.alloc(u8, encoded_len);
-        errdefer allocator.free(encoded);
-
         _ = std.base64.standard.Encoder.encode(encoded, encrypted);
-        allocator.free(encrypted);
-
         return encoded;
     }
 
-    fn executeDecrypt(self: *ComputeEffectExecutor, allocator: std.mem.Allocator, input: ?[]const u8) ![]const u8 {
-        const encoded = input orelse "";
+    fn executeDecrypt(self: *ComputeEffectExecutor, allocator: std.mem.Allocator, encoded: []const u8) ![]u8 {
         if (encoded.len == 0) return try allocator.dupe(u8, "");
 
         const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 
-        // Decode from base64
         const decoded_len = try std.base64.standard.Decoder.calcSizeForSlice(encoded);
         const encrypted = try allocator.alloc(u8, decoded_len);
         defer allocator.free(encrypted);
 
         try std.base64.standard.Decoder.decode(encrypted, encoded);
-
-        // Validate minimum length (nonce + tag)
         if (encrypted.len < 28) return error.InvalidCiphertext;
 
-        // Extract components
         const nonce = encrypted[0..12];
         const ciphertext_len = encrypted.len - 12 - 16;
         const ciphertext = encrypted[12..][0..ciphertext_len];
-        const tag = encrypted[12 + ciphertext_len..][0..16];
+        const tag = encrypted[12 + ciphertext_len ..][0..16];
 
-        // Allocate output buffer
         const plaintext = try allocator.alloc(u8, ciphertext_len);
         errdefer allocator.free(plaintext);
 
-        // Decrypt and verify
         ChaCha20Poly1305.decrypt(
             plaintext,
             ciphertext,
             tag.*,
-            "",  // No additional data
+            "",
             nonce.*,
-            self.encryption_key
+            self.encryption_key,
         ) catch return error.DecryptionFailed;
 
         return plaintext;
     }
 };
 
-/// Unified effect executor that delegates to specific executors
+/// Unified effect executor dispatching canonical `zerver.Effect` values.
 pub const UnifiedEffectExecutor = struct {
     allocator: std.mem.Allocator,
     http_executor: HttpEffectExecutor,
@@ -484,27 +481,113 @@ pub const UnifiedEffectExecutor = struct {
         self.compute_executor.deinit();
     }
 
+    /// Execute a canonical `zerver.Effect` and store the result into `ctx`.
     pub fn execute(
         self: *UnifiedEffectExecutor,
-        ctx: *slot_effect.CtxBase,
-        effect: slot_effect.Effect,
+        ctx: *zerver.CtxBase,
+        effect: zerver.Effect,
     ) !void {
         return switch (effect) {
-            .http_call => |http| try self.http_executor.execute(ctx, http),
+            .http_get => |h| try self.http_executor.executeToCtx(ctx, .GET, h.url, &.{}, null, h.token),
+            .http_head => |h| try self.http_executor.executeToCtx(ctx, .HEAD, h.url, h.headers, null, h.token),
+            .http_post => |h| try self.http_executor.executeToCtx(ctx, .POST, h.url, h.headers, h.body, h.token),
+            .http_put => |h| try self.http_executor.executeToCtx(ctx, .PUT, h.url, h.headers, h.body, h.token),
+            .http_delete => |h| try self.http_executor.executeToCtx(ctx, .DELETE, h.url, h.headers, if (h.body.len > 0) h.body else null, h.token),
+            .http_patch => |h| try self.http_executor.executeToCtx(ctx, .PATCH, h.url, h.headers, h.body, h.token),
+            .http_options => |h| try self.http_executor.executeToCtx(ctx, .OPTIONS, h.url, h.headers, null, h.token),
             .db_query => |query| try self.db_executor.executeQuery(ctx, query),
             .db_get => |get| try self.db_executor.executeGet(ctx, get),
             .db_put => |put| try self.db_executor.executePut(ctx, put),
             .db_del => |del| try self.db_executor.executeDelete(ctx, del),
+            .db_scan => |scan| try self.db_executor.executeScan(ctx, scan),
             .compute_task => |compute| try self.compute_executor.execute(ctx, compute),
-            .compensate => |comp| {
-                // TODO: Fix compensation execution once CompensateEffect structure is defined
-                _ = comp;
-                // Recursively execute the compensation effect
-                // try self.execute(ctx, comp.effect.*);
+            else => {
+                slog.warn("Unsupported effect in Zupervisor UnifiedEffectExecutor", &.{
+                    slog.Attr.string("effect", @tagName(effect)),
+                });
+                return error.UnsupportedEffect;
             },
         };
     }
+
+    /// Execute a canonical `zerver.Effect` and return a `zerver.EffectResult`
+    /// compatible with `zerver.Executor`'s `EffectHandlerFn`.
+    pub fn executeForZerver(
+        self: *UnifiedEffectExecutor,
+        effect: *const zerver.Effect,
+    ) anyerror!zerver.EffectResult {
+        return switch (effect.*) {
+            .db_get => |get| blk: {
+                const maybe = try self.db_executor.executeGetValue(get.key);
+                if (maybe) |bytes| {
+                    break :blk .{ .success = .{ .bytes = bytes, .allocator = self.allocator } };
+                }
+                break :blk .{ .failure = .{
+                    .kind = zerver.ErrorCode.NotFound,
+                    .ctx = .{ .what = "db", .key = "not_found" },
+                } };
+            },
+            .db_put => |put| blk: {
+                try self.db_executor.executePutValue(put.key, put.value);
+                const ack = try self.allocator.dupe(u8, put.value);
+                break :blk .{ .success = .{ .bytes = ack, .allocator = self.allocator } };
+            },
+            .db_del => |del| blk: {
+                const deleted = try self.db_executor.executeDeleteValue(del.key);
+                if (!deleted) {
+                    break :blk .{ .failure = .{
+                        .kind = zerver.ErrorCode.NotFound,
+                        .ctx = .{ .what = "db", .key = "not_found" },
+                    } };
+                }
+                const ack = try self.allocator.dupe(u8, "deleted");
+                break :blk .{ .success = .{ .bytes = ack, .allocator = self.allocator } };
+            },
+            .db_scan => |scan| blk: {
+                const bytes = try self.db_executor.executeScanValues(scan.prefix);
+                break :blk .{ .success = .{ .bytes = bytes, .allocator = self.allocator } };
+            },
+            .db_query => |query| blk: {
+                const bytes = try self.db_executor.executeQueryJson(self.allocator, query);
+                break :blk .{ .success = .{ .bytes = bytes, .allocator = self.allocator } };
+            },
+            .http_get => |h| blk: {
+                const bytes = try self.http_executor.fetch(self.allocator, .GET, h.url, &.{}, null);
+                break :blk .{ .success = .{ .bytes = bytes, .allocator = self.allocator } };
+            },
+            .http_post => |h| blk: {
+                const bytes = try self.http_executor.fetch(self.allocator, .POST, h.url, h.headers, h.body);
+                break :blk .{ .success = .{ .bytes = bytes, .allocator = self.allocator } };
+            },
+            .compute_task => |compute| blk: {
+                const bytes = try self.compute_executor.executeOperation(self.allocator, compute.operation);
+                break :blk .{ .success = .{ .bytes = bytes, .allocator = self.allocator } };
+            },
+            else => .{ .failure = .{
+                .kind = zerver.ErrorCode.NotImplemented,
+                .ctx = .{ .what = "effect", .key = @tagName(effect.*) },
+            } },
+        };
+    }
 };
+
+fn writeJsonString(writer: *std.Io.Writer, s: []const u8) !void {
+    try writer.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            0x08 => try writer.writeAll("\\b"),
+            0x0C => try writer.writeAll("\\f"),
+            0x00...0x07, 0x0B, 0x0E...0x1F => try writer.print("\\u{x:0>4}", .{c}),
+            else => try writer.writeByte(c),
+        }
+    }
+    try writer.writeByte('"');
+}
 
 // ============================================================================
 // Tests
@@ -512,27 +595,9 @@ pub const UnifiedEffectExecutor = struct {
 
 test "HttpEffectExecutor - initialization and configuration" {
     const testing = std.testing;
-
     var executor = HttpEffectExecutor.init(testing.allocator);
     defer executor.deinit();
-
-    // Verify security policy defaults
     try testing.expect(executor.security_policy.max_response_size > 0);
-}
-
-test "HttpEffectExecutor - slot storage pattern" {
-    const testing = std.testing;
-
-    // This test verifies the HTTP executor uses the correct slot storage pattern
-    // matching the database executor (using effect.result_slot)
-    // Actual HTTP calls require a real server and are tested via integration tests
-
-    var executor = HttpEffectExecutor.init(testing.allocator);
-    defer executor.deinit();
-
-    // The execute method signature confirms it uses effect.result_slot
-    const HttpCallEffect = slot_effect.HttpCallEffect;
-    _ = HttpCallEffect;
 }
 
 test "DbEffectExecutor - query execution" {
@@ -541,224 +606,67 @@ test "DbEffectExecutor - query execution" {
     var executor = try DbEffectExecutor.init(testing.allocator, ":memory:");
     defer executor.deinit();
 
-    var ctx = try slot_effect.CtxBase.init(testing.allocator, "test-db-001");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    var ctx = try zerver.CtxBase.init(arena.allocator());
     defer ctx.deinit();
 
-    const effect = slot_effect.DbQueryEffect{
-        .database = "test",
-        .query = "SELECT 1 as value",
-        .params = &[_]slot_effect.SqlParam{},
-        .result_slot = 100,
+    const effect = zerver.types.DbQuery{
+        .sql = "SELECT 1 as value",
+        .params = &.{},
+        .token = 100,
     };
 
     try executor.executeQuery(&ctx, effect);
-
-    // Verify result was stored
-    const result_ptr = ctx.slots.get("__db_result");
-    try testing.expect(result_ptr != null);
+    const result = try ctx._get(100, []const u8);
+    try testing.expect(result != null);
+    try testing.expectEqualStrings("[{\"value\":1}]", result.?);
 }
 
-test "ComputeEffectExecutor - hash task" {
+test "ComputeEffectExecutor - hash, encrypt, decrypt" {
     const testing = std.testing;
 
     var executor = ComputeEffectExecutor.init(testing.allocator);
     defer executor.deinit();
 
-    var ctx = try slot_effect.CtxBase.init(testing.allocator, "test-compute-001");
-    defer ctx.deinit();
-
-    const effect = slot_effect.ComputeTask{
-        .task_type = .hash,
-        .input = "hello world",
-        .result_slot = 100,
-    };
-
-    try executor.execute(&ctx, effect);
-
-    // Verify result was stored
-    const result_ptr = ctx.slots.get("__compute_result");
-    try testing.expect(result_ptr != null);
-}
-
-test "ComputeEffectExecutor - encrypt and decrypt" {
-    const testing = std.testing;
-
-    var executor = ComputeEffectExecutor.init(testing.allocator);
-    defer executor.deinit();
-
-    var ctx = try slot_effect.CtxBase.init(testing.allocator, "test-crypto-001");
-    defer ctx.deinit();
+    const hash = try executor.executeOperation(testing.allocator, "hash:hello world");
+    defer testing.allocator.free(hash);
+    try testing.expectEqual(@as(usize, 64), hash.len);
 
     const plaintext = "sensitive data";
-
-    // Encrypt
-    const encrypt_effect = slot_effect.ComputeTask{
-        .task_type = .encrypt,
-        .input = plaintext,
-        .result_slot = 100,
-    };
-
-    try executor.execute(&ctx, encrypt_effect);
-
-    const encrypted_ptr = ctx.slots.get("__compute_result");
-    try testing.expect(encrypted_ptr != null);
-
-    const encrypted = @as([*]const u8, @ptrCast(encrypted_ptr))[0..std.mem.len(@as([*:0]const u8, @ptrCast(encrypted_ptr)))];
-
-    // Verify encrypted is different from plaintext
+    const encrypted = try executor.executeEncrypt(testing.allocator, plaintext);
+    defer testing.allocator.free(encrypted);
     try testing.expect(!std.mem.eql(u8, encrypted, plaintext));
 
-    // Decrypt
-    const decrypt_effect = slot_effect.ComputeTask{
-        .task_type = .decrypt,
-        .input = encrypted,
-        .result_slot = 101,
-    };
-
-    try executor.execute(&ctx, decrypt_effect);
-
-    const decrypted_ptr = ctx.slots.get("__compute_result");
-    try testing.expect(decrypted_ptr != null);
-
-    const decrypted = @as([*]const u8, @ptrCast(decrypted_ptr))[0..plaintext.len];
-
-    // Verify decrypted matches original plaintext
+    const decrypted = try executor.executeDecrypt(testing.allocator, encrypted);
+    defer testing.allocator.free(decrypted);
     try testing.expectEqualStrings(plaintext, decrypted);
 }
 
-test "UnifiedEffectExecutor - initialization" {
+test "UnifiedEffectExecutor - database put/get/scan/del" {
     const testing = std.testing;
 
     var executor = try UnifiedEffectExecutor.init(testing.allocator, ":memory:");
     defer executor.deinit();
 
-    // Just verify it initializes and deinitializes correctly
-}
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
 
-test "UnifiedEffectExecutor - database effects" {
-    const testing = std.testing;
-
-    var executor = try UnifiedEffectExecutor.init(testing.allocator, ":memory:");
-    defer executor.deinit();
-
-    var ctx = try slot_effect.CtxBase.init(testing.allocator, "test-unified-001");
+    var ctx = try zerver.CtxBase.init(arena.allocator());
     defer ctx.deinit();
 
-    // Test db_put
-    const put_effect = slot_effect.Effect{
-        .db_put = .{
-            .database = "test",
-            .key = "foo",
-            .value = "bar",
-            .result_slot = 100,
-        },
-    };
-    try executor.execute(&ctx, put_effect);
+    try executor.execute(&ctx, .{ .db_put = .{ .key = "posts/1", .value = "{\"id\":1}", .token = 10 } });
+    try executor.execute(&ctx, .{ .db_get = .{ .key = "posts/1", .token = 11 } });
+    try executor.execute(&ctx, .{ .db_scan = .{ .prefix = "posts/", .token = 12 } });
+    try executor.execute(&ctx, .{ .db_del = .{ .key = "posts/1", .token = 13 } });
 
-    // Test db_get
-    const get_effect = slot_effect.Effect{
-        .db_get = .{
-            .database = "test",
-            .key = "foo",
-            .result_slot = 101,
-        },
-    };
-    try executor.execute(&ctx, get_effect);
+    const got = (try ctx._get(11, []const u8)).?;
+    try testing.expectEqualStrings("{\"id\":1}", got);
 
-    const value_ptr = ctx.slots.get("101");
-    try testing.expect(value_ptr != null);
+    const scanned = (try ctx._get(12, []const u8)).?;
+    try testing.expectEqualStrings("[{\"id\":1}]", scanned);
 
-    // Test db_query
-    const query_effect = slot_effect.Effect{
-        .db_query = .{
-            .database = "test",
-            .query = "SELECT 1 as value",
-            .params = &[_]slot_effect.SqlParam{},
-            .result_slot = 102,
-        },
-    };
-    try executor.execute(&ctx, query_effect);
-
-    const result_ptr = ctx.slots.get("__db_result");
-    try testing.expect(result_ptr != null);
-}
-
-test "UnifiedEffectExecutor - compute effects" {
-    const testing = std.testing;
-
-    var executor = try UnifiedEffectExecutor.init(testing.allocator, ":memory:");
-    defer executor.deinit();
-
-    var ctx = try slot_effect.CtxBase.init(testing.allocator, "test-unified-compute-001");
-    defer ctx.deinit();
-
-    // Test hash
-    const hash_effect = slot_effect.Effect{
-        .compute_task = .{
-            .task_type = .hash,
-            .input = "test data",
-            .result_slot = 200,
-        },
-    };
-    try executor.execute(&ctx, hash_effect);
-
-    const hash_ptr = ctx.slots.get("__compute_result");
-    try testing.expect(hash_ptr != null);
-
-    // Test encrypt
-    const encrypt_effect = slot_effect.Effect{
-        .compute_task = .{
-            .task_type = .encrypt,
-            .input = "secret",
-            .result_slot = 201,
-        },
-    };
-    try executor.execute(&ctx, encrypt_effect);
-
-    const encrypted_ptr = ctx.slots.get("__compute_result");
-    try testing.expect(encrypted_ptr != null);
-}
-
-test "UnifiedEffectExecutor - effect routing" {
-    const testing = std.testing;
-
-    var executor = try UnifiedEffectExecutor.init(testing.allocator, ":memory:");
-    defer executor.deinit();
-
-    var ctx = try slot_effect.CtxBase.init(testing.allocator, "test-routing-001");
-    defer ctx.deinit();
-
-    // Verify the executor has all three sub-executors initialized
-    // This confirms the integration is complete
-
-    // Test database effect routing
-    const db_effect = slot_effect.Effect{
-        .db_put = .{
-            .database = "test",
-            .key = "integration_test",
-            .value = "routing_works",
-            .result_slot = 300,
-        },
-    };
-    try executor.execute(&ctx, db_effect);
-
-    const db_result = ctx.slots.get("300");
-    try testing.expect(db_result != null);
-
-    // Test compute effect routing
-    const compute_effect = slot_effect.Effect{
-        .compute_task = .{
-            .task_type = .hash,
-            .input = "routing_test",
-            .result_slot = 301,
-        },
-    };
-    try executor.execute(&ctx, compute_effect);
-
-    const compute_result = ctx.slots.get("__compute_result");
-    try testing.expect(compute_result != null);
-
-    // HTTP effect routing would be tested here but requires network access
-    // The integration is verified by the fact that UnifiedEffectExecutor.execute
-    // has a case for .http_call that delegates to http_executor.execute
+    const deleted = (try ctx._get(13, []const u8)).?;
+    try testing.expectEqualStrings("deleted", deleted);
 }

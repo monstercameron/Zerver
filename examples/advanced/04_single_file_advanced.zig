@@ -95,7 +95,7 @@ pub const OperationLatency = struct {
 
 pub fn makeError(code: DomainError, message: []const u8, resource: []const u8) zerver.Error {
     return .{
-        .kind = @intCast(@intFromEnum(code)),
+        .kind = @intCast(@backingInt(code)),
         .ctx = .{
             .what = message,
             .key = resource,
@@ -127,7 +127,7 @@ pub fn mw_operation_latency(ctx: *zerver.CtxBase) !zerver.Decision {
     const latency_config = OperationLatency.scan();
     const latency = latency_config.random();
     const latency_str = try std.fmt.allocPrint(ctx.arena, "{d}", .{latency});
-    try ctx.slotPutString(@intFromEnum(Slot.operation_latency), latency_str);
+    try ctx.slotPutString(@backingInt(Slot.operation_latency), latency_str);
     std.debug.print("[latency] {d}ms\n", .{latency});
     return zerver.next();
 }
@@ -142,10 +142,10 @@ pub fn mw_authenticate(ctx: *zerver.CtxBase) !zerver.Decision {
     else
         return zerver.fail(makeError(.Unauthorized, "Invalid Authorization format", "auth"));
 
-    try ctx.slotPutString(@intFromEnum(Slot.auth_token), token);
+    try ctx.slotPutString(@backingInt(Slot.auth_token), token);
     std.debug.print("[auth] Token: {s}\n", .{token});
 
-    const latency_str = ctx.slotGetString(@intFromEnum(Slot.operation_latency)) orelse "50";
+    const latency_str = ctx.slotGetString(@backingInt(Slot.operation_latency)) orelse "50";
     const latency = std.fmt.parseInt(u32, latency_str, 10) catch 50;
     std.debug.print("[auth] Simulated latency: {d}ms\n", .{latency});
 
@@ -154,13 +154,13 @@ pub fn mw_authenticate(ctx: *zerver.CtxBase) !zerver.Decision {
 
 pub fn mw_rate_limit(ctx: *zerver.CtxBase) !zerver.Decision {
     const user_id = ctx.header("X-User-ID") orelse "anonymous";
-    try ctx.slotPutString(@intFromEnum(Slot.user_id), user_id);
+    try ctx.slotPutString(@backingInt(Slot.user_id), user_id);
     std.debug.print("[rate_limit] User: {s}\n", .{user_id});
     return zerver.next();
 }
 
 pub fn getOperationLatency(ctx: *zerver.CtxBase) u32 {
-    const latency_str = ctx.slotGetString(@intFromEnum(Slot.operation_latency)) orelse "50";
+    const latency_str = ctx.slotGetString(@backingInt(Slot.operation_latency)) orelse "50";
     return std.fmt.parseInt(u32, latency_str, 10) catch 50;
 }
 
@@ -172,7 +172,7 @@ pub fn query_extract_id(ctx: *zerver.CtxBase) !zerver.Decision {
     const todo_id = ctx.param("id") orelse {
         return zerver.fail(makeError(.InvalidInput, "Missing todo ID in path", "path"));
     };
-    try ctx.slotPutString(@intFromEnum(Slot.todo_id), todo_id);
+    try ctx.slotPutString(@backingInt(Slot.todo_id), todo_id);
     return zerver.next();
 }
 
@@ -183,7 +183,7 @@ pub fn query_list_todos(ctx: *zerver.CtxBase) !zerver.Decision {
 }
 
 pub fn query_get_todo(ctx: *zerver.CtxBase) !zerver.Decision {
-    const todo_id = ctx.slotGetString(@intFromEnum(Slot.todo_id)) orelse "unknown";
+    const todo_id = ctx.slotGetString(@backingInt(Slot.todo_id)) orelse "unknown";
     std.debug.print("[query] Getting todo: {s}\n", .{todo_id});
     return zerver.next();
 }
@@ -197,7 +197,7 @@ pub fn render_list(ctx: *zerver.CtxBase) !zerver.Decision {
 }
 
 pub fn render_item(ctx: *zerver.CtxBase) !zerver.Decision {
-    const todo_id = ctx.slotGetString(@intFromEnum(Slot.todo_id)) orelse "unknown";
+    const todo_id = ctx.slotGetString(@backingInt(Slot.todo_id)) orelse "unknown";
     const body = try std.fmt.allocPrint(ctx.arena, "{{\"id\":\"{s}\",\"title\":\"Sample Todo\",\"status\":\"pending\"}}", .{todo_id});
     return zerver.done(.{
         .status = 200,
@@ -210,19 +210,19 @@ pub fn render_item(ctx: *zerver.CtxBase) !zerver.Decision {
 // ═════════════════════════════════════════════════════════════════════════════
 
 pub fn mutation_create_todo(ctx: *zerver.CtxBase) !zerver.Decision {
-    const user_id = ctx.slotGetString(@intFromEnum(Slot.user_id)) orelse "anonymous";
+    const user_id = ctx.slotGetString(@backingInt(Slot.user_id)) orelse "anonymous";
     std.debug.print("[mutation] Creating todo for user: {s}\n", .{user_id});
     return zerver.next();
 }
 
 pub fn mutation_update_todo(ctx: *zerver.CtxBase) !zerver.Decision {
-    const todo_id = ctx.slotGetString(@intFromEnum(Slot.todo_id)) orelse "unknown";
+    const todo_id = ctx.slotGetString(@backingInt(Slot.todo_id)) orelse "unknown";
     std.debug.print("[mutation] Updating todo: {s}\n", .{todo_id});
     return zerver.next();
 }
 
 pub fn mutation_delete_todo(ctx: *zerver.CtxBase) !zerver.Decision {
-    const todo_id = ctx.slotGetString(@intFromEnum(Slot.todo_id)) orelse "unknown";
+    const todo_id = ctx.slotGetString(@backingInt(Slot.todo_id)) orelse "unknown";
     std.debug.print("[mutation] Deleting todo: {s}\n", .{todo_id});
     return zerver.next();
 }
@@ -257,7 +257,7 @@ pub fn render_deleted(ctx: *zerver.CtxBase) !zerver.Decision {
 
 fn error_handler(ctx: *zerver.CtxBase) !zerver.Decision {
     const error_info = ctx.lastError() orelse makeError(.Internal, "Unknown error", "system");
-    const error_code_val: DomainError = @enumFromInt(error_info.kind);
+    const error_code_val: DomainError = @fromBackingInt(error_info.kind);
 
     const status_code: u16 = switch (error_code_val) {
         .InvalidInput => 400,
@@ -295,10 +295,9 @@ fn mock_effect_handler(effect: *const zerver.Effect, timeout_ms: u32) anyerror!z
 // SERVER SETUP & MAIN
 // ═════════════════════════════════════════════════════════════════════════════
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    zerver.runtime_io.setGlobalIo(init.io);
+    const allocator = init.gpa;
 
     const config = zerver.server.Config{
         .addr = .{ .ip = .{ 127, 0, 0, 1 }, .port = 8081 },
@@ -311,12 +310,12 @@ pub fn main() !void {
 
     // Middleware chains
     var global_mw = try std.ArrayList(zerver.Step).initCapacity(allocator, 8);
-    defer global_mw.deinit();
+    defer global_mw.deinit(allocator);
     try global_mw.append(allocator, .{ .function = mw_logging });
     try global_mw.append(allocator, .{ .function = mw_operation_latency });
 
     var protected_mw = try std.ArrayList(zerver.Step).initCapacity(allocator, 10);
-    defer protected_mw.deinit();
+    defer protected_mw.deinit(allocator);
     try protected_mw.appendSlice(allocator, global_mw.items);
     try protected_mw.append(allocator, .{ .function = mw_authenticate });
     try protected_mw.append(allocator, .{ .function = mw_rate_limit });
@@ -366,7 +365,7 @@ pub fn main() !void {
     });
 
     // Print banner
-    try std.io.getStdOut().writeAll(
+    std.debug.print(
         \\ 
         \\╔══════════════════════════════════════════════════════════════════════════════╗
         \\║ Zerver Advanced Example: Todos Product (DDD + CQRS)                         ║
@@ -380,7 +379,7 @@ pub fn main() !void {
         \\
         \\═══════════════════════════════════════════════════════════════════════════════
         \\
-    );
+    , .{});
 
     // Test requests
     std.debug.print("Test 1: GET /todos\n", .{});
@@ -419,10 +418,10 @@ pub fn main() !void {
     const res5 = try server.handleRequest(&req5);
     std.debug.print("  Status: {d}\n  Body: {s}\n\n", .{ res5.status, res5.body });
 
-    try std.io.getStdOut().writeAll(
+    std.debug.print(
         \\═══════════════════════════════════════════════════════════════════════════════
         \\
         \\ ✓ Advanced example completed! Ready for Phase 2 with async/await.
         \\
-    );
+    , .{});
 }

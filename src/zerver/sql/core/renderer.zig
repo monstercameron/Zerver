@@ -72,8 +72,7 @@ pub const Renderer = struct {
         }
 
         if (query.limit) |limit_value| {
-            var writer = sql_buf.writer(allocator);
-            try writer.print(" LIMIT {d}", .{limit_value});
+            try sql_buf.print(allocator, " LIMIT {d}", .{limit_value});
         }
     }
 

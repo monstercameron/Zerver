@@ -1,17 +1,25 @@
 // src/zerver/routes/router.zig
-/// Router: path matching with :param support and route registration.
+/// Router: O(segments) zero-alloc path matching with method bucketing,
+/// pre-sorted priority order, and :param / *wildcard support.
 ///
-/// Routes are matched longest-literal first, then by number of params,
-/// then declaration order (stable).
+/// Routes are bucketed by HTTP method and kept sorted on registration by:
+///   1. literal_count descending
+///   2. param_count ascending
+///   3. declaration order ascending
+/// The first matching route in a method bucket is therefore guaranteed to be
+/// the highest-priority match, enabling immediate early exit.
 const std = @import("std");
 const route_types = @import("types.zig");
 const slog = @import("../observability/slog.zig");
+
+const method_bucket_count = @typeInfo(route_types.Method).@"enum".field_names.len;
+const max_stack_params = 16;
 
 /// A route pattern broken into segments.
 pub const Pattern = struct {
     segments: []const Segment,
     literal_count: usize, // number of non-param segments (for sorting priority)
-    param_names: []const []const u8, // sorted order of param names
+    param_names: []const []const u8, // declaration order of param names
 };
 
 /// A single segment in a route pattern.
@@ -21,8 +29,42 @@ pub const Segment = union(enum) {
     wildcard: []const u8, // greedy parameter name
 };
 
-/// Generic Router over handler type - breaks circular dependency
-/// HandlerType can be RouteSpec (business logic) or any other type (e.g., DLL function pointer)
+/// Stack-friendly parameter capture pair used during zero-alloc matching.
+pub const ParamPair = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+/// Zero-alloc in-place path segment scanner (skips empty segments between '/').
+const SegmentIter = struct {
+    path: []const u8,
+    pos: usize = 0,
+
+    inline fn next(self: *SegmentIter) ?[]const u8 {
+        const p = self.path;
+        var i = self.pos;
+        while (i < p.len and p[i] == '/') : (i += 1) {}
+        if (i >= p.len) {
+            self.pos = p.len;
+            return null;
+        }
+        const start = i;
+        while (i < p.len and p[i] != '/') : (i += 1) {}
+        self.pos = i;
+        return p[start..i];
+    }
+
+    inline fn restRaw(self: *SegmentIter) []const u8 {
+        const p = self.path;
+        var i = self.pos;
+        while (i < p.len and p[i] == '/') : (i += 1) {}
+        self.pos = p.len;
+        return p[i..];
+    }
+};
+
+/// Generic Router over handler type - breaks circular dependency.
+/// HandlerType can be RouteSpec (business logic) or any other type (e.g., DLL function pointer).
 pub fn Router(comptime HandlerType: type) type {
     return struct {
         const Self = @This();
@@ -41,386 +83,413 @@ pub fn Router(comptime HandlerType: type) type {
             params: std.StringHashMap([]const u8), // param_name -> path_segment_value
         };
 
-    allocator: std.mem.Allocator,
-    routes: std.ArrayList(CompiledRoute),
-    next_order: usize,
-
-    // URI Normalization Note (RFC 9110 §4.2.3):
-    // Current: Routes match paths exactly as received (after URL decoding)
-    // Trailing slash handling: "/foo" and "/foo/" are different routes
-    // RFC Guidelines for normalization:
-    //   - Remove dot segments: /foo/./bar → /foo/bar, /foo/../bar → /bar
-    //   - Normalize percent-encoding: %7E → ~ (unreserved chars)
-    //   - Case normalization: scheme/host are case-insensitive, path is case-sensitive
-    // Current implementation: server.zig performs basic normalization (removes /./ and /../)
-    // Trailing slash policy options:
-    //   1. Strict: /foo != /foo/ (current - explicit, no surprises)
-    //   2. Redirect: /foo/ → 301 to /foo (or vice versa)
-    //   3. Canonical: Register both, prefer one as canonical
-    // Recommendation: Keep current strict behavior; apps can explicitly handle both if needed.
-
-    pub fn init(allocator: std.mem.Allocator) !Self {
-        return .{
-            .allocator = allocator,
-            .routes = try std.ArrayList(CompiledRoute).initCapacity(allocator, 32),
-            .next_order = 0,
+        /// Route information for introspection.
+        pub const RouteInfo = struct {
+            method: []const u8,
+            path: []const u8,
         };
-    }
 
-    pub fn deinit(self: *Self) void {
-        for (self.routes.items) |route| {
-            // Free individual segment strings; param names reuse the same slices
-            for (route.pattern.segments) |seg| {
-                switch (seg) {
-                    .literal => |lit| self.allocator.free(lit),
-                    .param => |param| self.allocator.free(param),
-                    .wildcard => |param| self.allocator.free(param),
-                }
+        allocator: std.mem.Allocator,
+        method_routes: [method_bucket_count]std.ArrayList(CompiledRoute),
+        next_order: usize,
+
+        pub fn init(allocator: std.mem.Allocator) !Self {
+            var buckets: [method_bucket_count]std.ArrayList(CompiledRoute) = undefined;
+            for (&buckets) |*b| {
+                b.* = .empty;
             }
-            self.allocator.free(route.pattern.segments);
-            self.allocator.free(route.pattern.param_names);
+            return .{
+                .allocator = allocator,
+                .method_routes = buckets,
+                .next_order = 0,
+            };
         }
-        self.routes.deinit(self.allocator);
-    }
 
-    /// Add a route: method + path pattern -> handler
-    /// Path patterns use :param_name for path parameters.
-    /// Example: "/todos/:id/items/:item_id"
-    pub fn addRoute(
-        self: *Self,
-        method: route_types.Method,
-        path: []const u8,
-        handler: HandlerType,
-    ) !void {
-        const pattern = try self.compilePattern(path);
-
-        try self.routes.append(self.allocator, .{
-            .method = method,
-            .pattern = pattern,
-            .handler = handler,
-            .order = self.next_order,
-        });
-        self.next_order += 1;
-
-        // Re-sort routes by priority: longest-literal first, then fewer params, then order
-        self.sortRoutes();
-    }
-
-    /// Match a request (method + path) against registered routes.
-    /// Returns RouteMatch with extracted params if successful, null otherwise.
-    pub fn match(
-        self: *Self,
-        method: route_types.Method,
-        path: []const u8,
-        arena: std.mem.Allocator,
-    ) !?RouteMatch {
-        const path_segments = try self.splitPath(path, arena);
-        defer arena.free(path_segments);
-
-        var best_match: ?RouteMatch = null;
-        var best_literal_count: usize = 0;
-        var best_param_count: usize = std.math.maxInt(usize);
-        var best_order: usize = std.math.maxInt(usize);
-
-        for (self.routes.items) |route| {
-            if (route.method != method) continue;
-
-            var params = std.StringHashMap([]const u8).init(arena);
-            var matched = true;
-            var path_index: usize = 0;
-
-            segments_loop: for (route.pattern.segments, 0..) |segment, seg_index| {
-                switch (segment) {
-                    .literal => |lit| {
-                        if (path_index >= path_segments.len or !std.mem.eql(u8, lit, path_segments[path_index])) {
-                            matched = false;
-                            break :segments_loop;
+        pub fn deinit(self: *Self) void {
+            for (&self.method_routes) |*bucket| {
+                for (bucket.items) |route| {
+                    for (route.pattern.segments) |seg| {
+                        switch (seg) {
+                            .literal => |lit| self.allocator.free(lit),
+                            .param => |param| self.allocator.free(param),
+                            .wildcard => |param| self.allocator.free(param),
                         }
-                        path_index += 1;
-                    },
-                    .param => |param_name| {
-                        if (path_index >= path_segments.len) {
-                            matched = false;
-                            break :segments_loop;
-                        }
-                        try params.put(param_name, path_segments[path_index]);
-                        path_index += 1;
-                    },
-                    .wildcard => |param_name| {
-                        const remaining = path_segments[path_index..];
-                        const joined = try joinSegments(arena, remaining);
-                        try params.put(param_name, joined);
-                        path_index = path_segments.len;
-                        if (seg_index != route.pattern.segments.len - 1) {
-                            matched = false;
-                        }
-                        break :segments_loop;
-                    },
+                    }
+                    self.allocator.free(route.pattern.segments);
+                    self.allocator.free(route.pattern.param_names);
+                }
+                bucket.deinit(self.allocator);
+            }
+        }
+
+        inline fn bucketIndex(method: route_types.Method) usize {
+            return @intCast(@backingInt(method));
+        }
+
+        /// Add a route: method + path pattern -> handler.
+        /// Keeps the method bucket sorted by priority (literal_count desc, param_count asc, order asc).
+        pub fn addRoute(
+            self: *Self,
+            method: route_types.Method,
+            path: []const u8,
+            handler: HandlerType,
+        ) !void {
+            const pattern = try self.compilePattern(path);
+            const bucket = &self.method_routes[bucketIndex(method)];
+
+            const new_route = CompiledRoute{
+                .method = method,
+                .pattern = pattern,
+                .handler = handler,
+                .order = self.next_order,
+            };
+            self.next_order += 1;
+
+            // Insert at sorted position to maintain priority invariant.
+            var insert_idx: usize = bucket.items.len;
+            for (bucket.items, 0..) |existing, i| {
+                if (compareRoutes({}, new_route, existing)) {
+                    insert_idx = i;
+                    break;
                 }
             }
+            try bucket.insert(self.allocator, insert_idx, new_route);
+        }
 
-            if (!matched) continue;
-            if (path_index != path_segments.len) continue;
+        /// Zero-allocation route match helper for fast path checks and Allow header synthesis.
+        /// Stores up to 16 captured parameter slices in `out_params` when provided.
+        pub fn matchNoAlloc(
+            self: *const Self,
+            method: route_types.Method,
+            path: []const u8,
+            out_params: ?*[max_stack_params]ParamPair,
+            out_count: ?*usize,
+        ) ?HandlerType {
+            const bucket = &self.method_routes[bucketIndex(method)];
+            var stack_params: [max_stack_params]ParamPair = undefined;
+            const target = out_params orelse &stack_params;
 
-            const literal_count = route.pattern.literal_count;
-            const param_count = route.pattern.segments.len - route.pattern.literal_count;
-            const order = route.order;
-
-            var take_match = false;
-            if (best_match == null) {
-                take_match = true;
-            } else if (literal_count > best_literal_count) {
-                take_match = true;
-            } else if (literal_count == best_literal_count) {
-                if (param_count < best_param_count) {
-                    take_match = true;
-                } else if (param_count == best_param_count and order < best_order) {
-                    take_match = true;
+            for (bucket.items) |*route| {
+                var param_count: usize = 0;
+                if (matchCompiledNoAlloc(route, path, target, &param_count)) {
+                    if (out_count) |cnt| cnt.* = param_count;
+                    return route.handler;
                 }
             }
+            if (out_count) |cnt| cnt.* = 0;
+            return null;
+        }
 
-            if (take_match) {
-                best_match = RouteMatch{
+        /// Match a request (method + path) against registered routes.
+        /// Uses zero-alloc in-place segment scanning and a stack param buffer;
+        /// allocates `RouteMatch.params` entries only after a route wins.
+        pub fn match(
+            self: *Self,
+            method: route_types.Method,
+            path: []const u8,
+            arena: std.mem.Allocator,
+        ) !?RouteMatch {
+            const bucket = &self.method_routes[bucketIndex(method)];
+            var stack_params: [max_stack_params]ParamPair = undefined;
+
+            for (bucket.items) |*route| {
+                var param_count: usize = 0;
+                var overflow = false;
+                if (!matchCompiled(route, path, &stack_params, &param_count, &overflow)) {
+                    continue;
+                }
+
+                var params = std.StringHashMap([]const u8).init(arena);
+                if (overflow) {
+                    errdefer params.deinit();
+                    try populateParamsFromMatch(route, path, &params, arena);
+                } else if (param_count > 0) {
+                    errdefer params.deinit();
+                    try params.ensureTotalCapacity(@intCast(param_count));
+                    for (stack_params[0..param_count]) |pair| {
+                        const value = if (needsWildcardNormalize(pair.value))
+                            try normalizeWildcard(arena, pair.value)
+                        else
+                            pair.value;
+                        params.putAssumeCapacity(pair.name, value);
+                    }
+                }
+
+                return RouteMatch{
                     .handler = route.handler,
                     .params = params,
                 };
-                best_literal_count = literal_count;
-                best_param_count = param_count;
-                best_order = order;
+            }
+
+            return null;
+        }
+
+        /// Get allowed methods for a given path (RFC 9110 Section 9.3.7).
+        /// Uses `matchNoAlloc` so 404/405/OPTIONS checks allocate zero HashMaps.
+        pub fn getAllowedMethods(self: *Self, path: []const u8, arena: std.mem.Allocator) ![]const u8 {
+            var allowed = try std.ArrayList(u8).initCapacity(arena, 64);
+
+            const methods = [_]route_types.Method{ .GET, .HEAD, .POST, .PUT, .DELETE, .PATCH, .OPTIONS };
+            for (methods) |method| {
+                var found = self.matchNoAlloc(method, path, null, null) != null;
+                if (!found and method == .HEAD) {
+                    found = self.matchNoAlloc(.GET, path, null, null) != null;
+                }
+
+                if (found) {
+                    if (allowed.items.len > 0) try allowed.appendSlice(arena, ", ");
+                    try allowed.appendSlice(arena, methodToName(method));
+                }
+            }
+
+            if (allowed.items.len == 0) {
+                try allowed.appendSlice(arena, "OPTIONS");
+            } else if (!std.mem.containsAtLeast(u8, allowed.items, 1, "OPTIONS")) {
+                try allowed.appendSlice(arena, ", OPTIONS");
+            }
+
+            return allowed.items;
+        }
+
+        /// Total number of registered routes across all HTTP methods.
+        pub fn routeCount(self: *const Self) usize {
+            var total: usize = 0;
+            for (&self.method_routes) |*bucket| {
+                total += bucket.items.len;
+            }
+            return total;
+        }
+
+        /// Get all registered routes (for introspection/debugging).
+        pub fn getAllRoutes(self: *Self, allocator: std.mem.Allocator) ![]RouteInfo {
+            const total = self.routeCount();
+
+            var result = try std.ArrayList(RouteInfo).initCapacity(allocator, total);
+            errdefer result.deinit(allocator);
+
+            for (&self.method_routes) |*bucket| {
+                for (bucket.items) |route| {
+                    const path = try self.reconstructPath(route.pattern, allocator);
+                    try result.append(allocator, .{
+                        .method = methodToName(route.method),
+                        .path = path,
+                    });
+                }
+            }
+
+            return result.toOwnedSlice(allocator);
+        }
+
+        fn reconstructPath(_: *Self, pattern: Pattern, allocator: std.mem.Allocator) ![]const u8 {
+            var result = try std.ArrayList(u8).initCapacity(allocator, 128);
+            errdefer result.deinit(allocator);
+
+            try result.append(allocator, '/');
+            for (pattern.segments, 0..) |segment, i| {
+                if (i > 0) try result.append(allocator, '/');
+                switch (segment) {
+                    .literal => |lit| try result.appendSlice(allocator, lit),
+                    .param => |param| {
+                        try result.append(allocator, ':');
+                        try result.appendSlice(allocator, param);
+                    },
+                    .wildcard => |param| {
+                        try result.append(allocator, '*');
+                        try result.appendSlice(allocator, param);
+                    },
+                }
+            }
+
+            return result.toOwnedSlice(allocator);
+        }
+
+        fn compilePattern(self: *Self, path: []const u8) !Pattern {
+            var segments = try std.ArrayList(Segment).initCapacity(self.allocator, 16);
+            defer segments.deinit(self.allocator);
+
+            var param_names = try std.ArrayList([]const u8).initCapacity(self.allocator, 8);
+            defer param_names.deinit(self.allocator);
+
+            var literal_count: usize = 0;
+            var wildcard_seen = false;
+            var it = std.mem.splitScalar(u8, path, '/');
+            while (it.next()) |seg| {
+                if (seg.len == 0) continue;
+                if (wildcard_seen) return error.InvalidRoutePattern;
+
+                if (seg[0] == ':') {
+                    const param_dup = try self.allocator.dupe(u8, seg[1..]);
+                    try segments.append(self.allocator, .{ .param = param_dup });
+                    try param_names.append(self.allocator, param_dup);
+                } else if (seg[0] == '*') {
+                    const param_name = seg[1..];
+                    if (param_name.len == 0) return error.InvalidRoutePattern;
+                    const param_dup = try self.allocator.dupe(u8, param_name);
+                    try segments.append(self.allocator, .{ .wildcard = param_dup });
+                    try param_names.append(self.allocator, param_dup);
+                    wildcard_seen = true;
+                } else {
+                    const lit_dup = try self.allocator.dupe(u8, seg);
+                    try segments.append(self.allocator, .{ .literal = lit_dup });
+                    literal_count += 1;
+                }
+            }
+
+            const segments_copy = try self.allocator.dupe(Segment, segments.items);
+            const param_names_copy = try self.allocator.dupe([]const u8, param_names.items);
+
+            return Pattern{
+                .segments = segments_copy,
+                .literal_count = literal_count,
+                .param_names = param_names_copy,
+            };
+        }
+
+        fn matchCompiledNoAlloc(
+            route: *const CompiledRoute,
+            path: []const u8,
+            out_params: *[max_stack_params]ParamPair,
+            out_count: *usize,
+        ) bool {
+            var overflow = false;
+            return matchCompiled(route, path, out_params, out_count, &overflow);
+        }
+
+        fn matchCompiled(
+            route: *const CompiledRoute,
+            path: []const u8,
+            out_params: *[max_stack_params]ParamPair,
+            out_count: *usize,
+            overflow: *bool,
+        ) bool {
+            var iter = SegmentIter{ .path = path };
+            var count: usize = 0;
+            const segs = route.pattern.segments;
+
+            for (segs, 0..) |segment, seg_index| {
+                switch (segment) {
+                    .literal => |lit| {
+                        const actual = iter.next() orelse return false;
+                        if (!std.mem.eql(u8, lit, actual)) return false;
+                    },
+                    .param => |param_name| {
+                        const actual = iter.next() orelse return false;
+                        if (count < max_stack_params) {
+                            out_params[count] = .{ .name = param_name, .value = actual };
+                        } else {
+                            overflow.* = true;
+                        }
+                        count += 1;
+                    },
+                    .wildcard => |param_name| {
+                        if (seg_index != segs.len - 1) return false;
+                        const rest = iter.restRaw();
+                        if (count < max_stack_params) {
+                            out_params[count] = .{ .name = param_name, .value = rest };
+                        } else {
+                            overflow.* = true;
+                        }
+                        count += 1;
+                        out_count.* = count;
+                        return true;
+                    },
+                }
+            }
+
+            // Ensure no unmatched trailing segments remain in path.
+            if (iter.next() != null) return false;
+            out_count.* = count;
+            return true;
+        }
+
+        fn populateParamsFromMatch(
+            route: *const CompiledRoute,
+            path: []const u8,
+            params: *std.StringHashMap([]const u8),
+            arena: std.mem.Allocator,
+        ) !void {
+            var iter = SegmentIter{ .path = path };
+            for (route.pattern.segments) |segment| {
+                switch (segment) {
+                    .literal => {
+                        _ = iter.next();
+                    },
+                    .param => |param_name| {
+                        const actual = iter.next().?;
+                        try params.put(param_name, actual);
+                    },
+                    .wildcard => |param_name| {
+                        const rest = iter.restRaw();
+                        const value = if (needsWildcardNormalize(rest))
+                            try normalizeWildcard(arena, rest)
+                        else
+                            rest;
+                        try params.put(param_name, value);
+                        return;
+                    },
+                }
             }
         }
 
-        return best_match;
-    }
-
-    /// Get allowed methods for a given path (RFC 9110 Section 9.3.7).
-    /// Returns a comma-separated string of allowed HTTP methods for the path.
-    pub fn getAllowedMethods(self: *Self, path: []const u8, arena: std.mem.Allocator) ![]const u8 {
-        var allowed = try std.ArrayList(u8).initCapacity(arena, 64);
-
-        // Check each method to see if there's a route for it
-        const methods = [_]route_types.Method{ .GET, .HEAD, .POST, .PUT, .DELETE, .PATCH, .OPTIONS };
-        // CONNECT and TRACE (RFC 9110 Sections 9.3.6, 9.3.8) demand bespoke behaviors,
-        // so we intentionally omit them from the generic Allow synthesis.
-
-        for (methods) |method| {
-            var match_found = self.match(method, path, arena) catch null;
-            if (match_found == null and method == .HEAD) {
-                match_found = self.match(.GET, path, arena) catch null;
-            }
-
-            if (match_found != null) {
-                if (allowed.items.len > 0) try allowed.appendSlice(arena, ", ");
-                const method_str = switch (method) {
-                    .GET => "GET",
-                    .HEAD => "HEAD",
-                    .POST => "POST",
-                    .PUT => "PUT",
-                    .DELETE => "DELETE",
-                    .PATCH => "PATCH",
-                    .OPTIONS => "OPTIONS",
-                    else => continue,
-                };
-                try allowed.appendSlice(arena, method_str);
-            }
+        inline fn needsWildcardNormalize(rest: []const u8) bool {
+            if (rest.len == 0) return false;
+            if (rest[rest.len - 1] == '/') return true;
+            return std.mem.indexOf(u8, rest, "//") != null;
         }
 
-        // Always allow OPTIONS
-        if (allowed.items.len == 0) {
-            try allowed.appendSlice(arena, "OPTIONS");
-        } else if (!std.mem.containsAtLeast(u8, allowed.items, 1, "OPTIONS")) {
-            try allowed.appendSlice(arena, ", OPTIONS");
+        fn normalizeWildcard(arena: std.mem.Allocator, rest: []const u8) ![]const u8 {
+            var buf = try std.ArrayList(u8).initCapacity(arena, rest.len);
+            var it = std.mem.splitScalar(u8, rest, '/');
+            var first = true;
+            while (it.next()) |seg| {
+                if (seg.len == 0) continue;
+                if (!first) buf.appendAssumeCapacity('/');
+                first = false;
+                buf.appendSliceAssumeCapacity(seg);
+            }
+            return buf.items;
         }
 
-        return allowed.items;
-    }
+        fn compareRoutes(_: void, a: CompiledRoute, b: CompiledRoute) bool {
+            if (a.pattern.literal_count != b.pattern.literal_count) {
+                return a.pattern.literal_count > b.pattern.literal_count;
+            }
+            const a_params = a.pattern.segments.len - a.pattern.literal_count;
+            const b_params = b.pattern.segments.len - b.pattern.literal_count;
+            if (a_params != b_params) {
+                return a_params < b_params;
+            }
+            return a.order < b.order;
+        }
 
-    /// Route information for introspection
-    pub const RouteInfo = struct {
-        method: []const u8,
-        path: []const u8,
-    };
-
-    /// Get all registered routes (for introspection/debugging)
-    pub fn getAllRoutes(self: *Self, allocator: std.mem.Allocator) ![]RouteInfo {
-        var result = try std.ArrayList(RouteInfo).initCapacity(allocator, self.routes.items.len);
-        errdefer result.deinit(allocator);
-
-        for (self.routes.items) |route| {
-            const method_str = switch (route.method) {
+        fn methodToName(method: route_types.Method) []const u8 {
+            return switch (method) {
                 .GET => "GET",
+                .HEAD => "HEAD",
                 .POST => "POST",
                 .PUT => "PUT",
                 .DELETE => "DELETE",
                 .PATCH => "PATCH",
-                .HEAD => "HEAD",
                 .OPTIONS => "OPTIONS",
                 .TRACE => "TRACE",
                 .CONNECT => "CONNECT",
             };
-
-            const path = try self.reconstructPath(route.pattern, allocator);
-            try result.append(allocator, .{
-                .method = method_str,
-                .path = path,
-            });
         }
-
-        return result.toOwnedSlice(allocator);
-    }
-
-    /// Reconstruct path pattern from compiled segments
-    fn reconstructPath(self: *Self, pattern: Pattern, allocator: std.mem.Allocator) ![]const u8 {
-        _ = self;
-        var result = try std.ArrayList(u8).initCapacity(allocator, 128);
-        errdefer result.deinit(allocator);
-
-        try result.append(allocator, '/');
-
-        for (pattern.segments, 0..) |segment, i| {
-            if (i > 0) try result.append(allocator, '/');
-
-            switch (segment) {
-                .literal => |lit| try result.appendSlice(allocator, lit),
-                .param => |param| {
-                    try result.append(allocator, ':');
-                    try result.appendSlice(allocator, param);
-                },
-                .wildcard => |param| {
-                    try result.append(allocator, '*');
-                    try result.appendSlice(allocator, param);
-                },
-            }
-        }
-
-        return result.toOwnedSlice(allocator);
-    }
-
-    /// Compile a path pattern into segments.
-    /// "/todos/:id/items" → [literal("todos"), param("id"), literal("items")]
-    fn compilePattern(self: *Self, path: []const u8) !Pattern {
-        var segments = try std.ArrayList(Segment).initCapacity(self.allocator, 16);
-        defer segments.deinit(self.allocator);
-
-        var param_names = try std.ArrayList([]const u8).initCapacity(self.allocator, 8);
-        defer param_names.deinit(self.allocator);
-
-        var literal_count: usize = 0;
-
-        var wildcard_seen = false;
-        var it = std.mem.splitSequence(u8, path, "/");
-        while (it.next()) |seg| {
-            if (seg.len == 0) continue; // skip empty segments from leading/trailing /
-            if (wildcard_seen) return error.InvalidRoutePattern;
-
-            if (std.mem.startsWith(u8, seg, ":")) {
-                const param_name = seg[1..];
-                // Duplicate param_name to ensure it survives beyond the original path slice
-                const param_dup = try self.allocator.dupe(u8, param_name);
-                try segments.append(self.allocator, .{ .param = param_dup });
-                try param_names.append(self.allocator, param_dup);
-            } else if (std.mem.startsWith(u8, seg, "*")) {
-                const param_name = seg[1..];
-                if (param_name.len == 0) return error.InvalidRoutePattern;
-                const param_dup = try self.allocator.dupe(u8, param_name);
-                try segments.append(self.allocator, .{ .wildcard = param_dup });
-                try param_names.append(self.allocator, param_dup);
-                wildcard_seen = true;
-            } else {
-                // Duplicate literal segments to ensure they survive beyond the original path slice
-                const lit_dup = try self.allocator.dupe(u8, seg);
-                try segments.append(self.allocator, .{ .literal = lit_dup });
-                literal_count += 1;
-            }
-        }
-
-        const segments_copy = try self.allocator.dupe(Segment, segments.items);
-        const param_names_copy = try self.allocator.dupe([]const u8, param_names.items);
-
-        return Pattern{
-            .segments = segments_copy,
-            .literal_count = literal_count,
-            .param_names = param_names_copy,
-        };
-    }
-
-    /// Split a path into segments by "/", filtering empty segments.
-    fn splitPath(_: *Self, path: []const u8, arena: std.mem.Allocator) ![][]const u8 {
-        var segments = try std.ArrayList([]const u8).initCapacity(arena, 16);
-        defer segments.deinit(arena);
-
-        var it = std.mem.splitSequence(u8, path, "/");
-        while (it.next()) |seg| {
-            if (seg.len > 0) {
-                try segments.append(arena, seg);
-            }
-        }
-
-        return arena.dupe([]const u8, segments.items);
-    }
-
-    fn joinSegments(arena: std.mem.Allocator, segments: [][]const u8) ![]const u8 {
-        if (segments.len == 0) {
-            return "";
-        }
-
-        var total: usize = segments.len - 1;
-        for (segments) |seg| {
-            total += seg.len;
-        }
-
-        var buffer = try arena.alloc(u8, total);
-        var index: usize = 0;
-        for (segments, 0..) |seg, i| {
-            if (i != 0) {
-                buffer[index] = '/';
-                index += 1;
-            }
-            std.mem.copyForwards(u8, buffer[index .. index + seg.len], seg);
-            index += seg.len;
-        }
-
-        return buffer;
-    }
-
-    /// Sort routes by priority: longest-literal first, then fewer params, then order.
-    fn sortRoutes(self: *Self) void {
-        const routes = self.routes.items;
-        std.mem.sort(CompiledRoute, routes, {}, compareRoutes);
-    }
-
-    fn compareRoutes(_: void, a: CompiledRoute, b: CompiledRoute) bool {
-        // Higher literal count = higher priority (sort descending)
-        if (a.pattern.literal_count != b.pattern.literal_count) {
-            return a.pattern.literal_count > b.pattern.literal_count;
-        }
-
-        // Fewer params = higher priority (sort ascending)
-        const a_params = a.pattern.segments.len - a.pattern.literal_count;
-        const b_params = b.pattern.segments.len - b.pattern.literal_count;
-        if (a_params != b_params) {
-            return a_params < b_params;
-        }
-
-        // Preserve declaration order for ties.
-        return a.order < b.order;
-    }
-    };  // End of generic Router function
+    };
 }
 
 /// Tests for generic Router using core types.RouteSpec
 pub fn testRouter() !void {
-    // Import core types for testing
     const core_types = @import("../core/types.zig");
     const TestRouter = Router(core_types.RouteSpec);
 
-    const gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
     var router = try TestRouter.init(allocator);
     defer router.deinit();
 
-    // Add some test routes
     const spec1 = core_types.RouteSpec{ .steps = &.{} };
     const spec2 = core_types.RouteSpec{ .steps = &.{} };
     const spec3 = core_types.RouteSpec{ .steps = &.{} };
@@ -429,7 +498,6 @@ pub fn testRouter() !void {
     try router.addRoute(.GET, "/todos/:id", spec2);
     try router.addRoute(.GET, "/todos/:id/items/:item_id", spec3);
 
-    // Test exact match
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 

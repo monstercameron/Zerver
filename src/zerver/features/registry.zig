@@ -28,7 +28,7 @@ pub fn FeatureRegistry(comptime features: anytype) type {
             @compileError("FeatureRegistry expects a tuple, not a regular struct");
         }
     }
-    const num_features = features_type_info.@"struct".fields.len;
+    const num_features = features_type_info.@"struct".field_names.len;
 
     return struct {
         /// Automatically generated routing effect handler

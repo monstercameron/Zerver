@@ -274,9 +274,9 @@ pub fn Element(
         pub fn render(self: Self, writer: anytype) !void {
             try writer.print("<{s}", .{tag});
 
-            const attr_fields = std.meta.fields(AttrType);
-            inline for (attr_fields) |field| {
-                try renderAttr(writer, field.name, @field(self.attrs, field.name));
+            const attr_names = @typeInfo(AttrType).@"struct".field_names;
+            inline for (attr_names) |field_name| {
+                try renderAttr(writer, field_name, @field(self.attrs, field_name));
             }
 
             try writer.writeAll(">");
@@ -284,8 +284,8 @@ pub fn Element(
             const is_void = comptime isVoidElement(tag);
 
             if (comptime is_void) {
-                const child_fields = std.meta.fields(Children);
-                if (child_fields.len != 0) {
+                const child_names = @typeInfo(Children).@"struct".field_names;
+                if (child_names.len != 0) {
                     @compileError("Void elements cannot have children");
                 }
                 return;
@@ -358,7 +358,9 @@ inline fn isVoidElement(comptime tag: []const u8) bool {
 
 /// Generate a struct containing helper functions for common tags.
 fn makeTags(comptime names: anytype) type {
-    var fields: [names.len]std.builtin.Type.StructField = undefined;
+    var field_names: [names.len][]const u8 = undefined;
+    var field_types: [names.len]type = undefined;
+    var field_attrs: [names.len]std.builtin.Type.Struct.FieldAttributes = undefined;
 
     inline for (names, 0..) |name, idx| {
         const Factory = struct {
@@ -371,21 +373,16 @@ fn makeTags(comptime names: anytype) type {
         };
         const func = Factory.call;
 
-        fields[idx] = .{
-            .name = name,
-            .type = @TypeOf(func),
+        field_names[idx] = name;
+        field_types[idx] = @TypeOf(func);
+        field_attrs[idx] = .{
             .default_value_ptr = &func,
-            .is_comptime = true,
-            .alignment = @alignOf(@TypeOf(func)),
+            .@"comptime" = true,
+            .@"align" = @alignOf(@TypeOf(func)),
         };
     }
 
-    return @Type(.{ .@"struct" = .{
-        .layout = .auto,
-        .fields = &fields,
-        .decls = &.{},
-        .is_tuple = false,
-    } });
+    return @Struct(.auto, null, &field_names, &field_types, &field_attrs);
 }
 
 pub const Tags = makeTags(.{
@@ -518,3 +515,24 @@ pub const u = tags.u;
 pub const ul = tags.ul;
 pub const video = tags.video;
 pub const wbr = tags.wbr;
+
+test "html element rendering and escaping" {
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+
+    try writeDoctype(&out.writer);
+    const page = div(Attrs{ .id = "main", .class = "hero" }, .{
+        h1(Attrs{}, .{text("Hello <Zerver> & \"Zig\"")}),
+        p(Attrs{}, .{textDynamic("x < y && 'ok'")}),
+        img(Attrs{ .src = "/logo.png", .alt = "logo" }, .{}),
+    });
+    try page.render(&out.writer);
+
+    const rendered = out.written();
+    try std.testing.expect(std.mem.startsWith(u8, rendered, "<!DOCTYPE html>\n"));
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "<div id=\"main\" class=\"hero\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Hello &lt;Zerver&gt; &amp; &quot;Zig&quot;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "x &lt; y &amp;&amp; &#39;ok&#39;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "<img src=\"/logo.png\" alt=\"logo\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "</img>") == null);
+}

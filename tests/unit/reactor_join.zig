@@ -32,7 +32,12 @@ test "join any resumes on first completion" {
     var state = makeState(.any, 2, 1);
     const resolution = state.record(.{ .required = false, .success = false });
     try std.testing.expect(resolution == .Resume);
-    try std.testing.expectEqual(join.Status.success, resolution.Resume.status);
+    try std.testing.expectEqual(join.Status.failure, resolution.Resume.status);
+
+    var ok_state = makeState(.any, 2, 1);
+    const ok_res = ok_state.record(.{ .required = false, .success = true });
+    try std.testing.expect(ok_res == .Resume);
+    try std.testing.expectEqual(join.Status.success, ok_res.Resume.status);
 }
 
 test "join any propagates required failure" {
@@ -58,12 +63,12 @@ test "join first_success fails when required fail and no success" {
     try std.testing.expectEqual(join.Status.failure, resolution.Resume.status);
 }
 
-test "join first_success succeeds when only optional failures" {
+test "join first_success fails when only optional failures occur" {
     var state = makeState(.first_success, 2, 0);
     try std.testing.expect(state.record(.{ .required = false, .success = false }) == .Pending);
     const resolution = state.record(.{ .required = false, .success = false });
     try std.testing.expect(resolution == .Resume);
-    try std.testing.expectEqual(join.Status.success, resolution.Resume.status);
+    try std.testing.expectEqual(join.Status.failure, resolution.Resume.status);
 }
 
 test "join all_required resumes when required complete" {

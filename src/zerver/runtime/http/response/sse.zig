@@ -13,7 +13,7 @@ pub const SSEEvent = struct {
 
 /// Format an SSE event according to the HTML Living Standard.
 pub fn formatEvent(arena: std.mem.Allocator, event: SSEEvent) ![]const u8 {
-    var buf = try std.ArrayList(u8).initCapacity(arena, 256);
+    var buf = try std.Io.Writer.Allocating.initCapacity(arena, 256);
 
     // Performance Note: For broadcast SSE (1 event → N clients), we allocate N buffers.
     // Optimization approaches:
@@ -22,7 +22,7 @@ pub fn formatEvent(arena: std.mem.Allocator, event: SSEEvent) ![]const u8 {
     // 3. Use a thread-local scratch buffer pool (reduces allocation overhead)
     // Tradeoff: Current approach is simpler and works well for <100 concurrent clients.
     // For larger scale (1000+ clients), approach #1 would provide best ROI.
-    const w = buf.writer(arena);
+    const w = &buf.writer;
 
     if (event.event) |event_type| {
         try w.print("event: {s}\n", .{event_type});
@@ -45,7 +45,7 @@ pub fn formatEvent(arena: std.mem.Allocator, event: SSEEvent) ![]const u8 {
 
     try w.writeAll("\n");
 
-    return buf.items;
+    return buf.written();
 }
 
 /// Construct a streaming response configured for Server-Sent Events.

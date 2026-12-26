@@ -4,8 +4,16 @@ const std = @import("std");
 const server_init = @import("src/zerver/bootstrap/init.zig");
 const slog = @import("src/zerver/observability/slog.zig");
 const termination = @import("src/zerver/runtime/termination.zig");
+const runtime_io = @import("src/zerver/runtime/io.zig");
+const http_effects = @import("src/zerver/runtime/reactor/http_effects.zig");
+const effectors = @import("src/zerver/runtime/reactor/effectors.zig");
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
+    runtime_io.setGlobalIo(init.io);
+    defer runtime_io.clearGlobalIo();
+    defer http_effects.deinitSharedClient();
+    defer effectors.deinitGlobalKvCache();
+
     try slog.setupDefaultLoggerWithFile("logs/server.log");
     defer slog.closeDefaultLoggerFile();
     slog.info("Logging configured", &.{
@@ -18,9 +26,7 @@ pub fn main() !void {
         });
     };
 
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    const allocator = init.gpa;
 
     // Initialize server with routes
     var init_bundle = try server_init.initializeServer(allocator);

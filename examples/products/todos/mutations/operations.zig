@@ -13,18 +13,18 @@ const slog = @import("src/zerver/observability/slog.zig");
 
 /// Mutation: Create new todo
 pub fn mutation_create_todo(ctx: *zerver.CtxBase) !zerver.Decision {
-    const user_id = ctx.slotGetString(@intFromEnum(middleware.Slot.user_id)) orelse "anonymous";
+    const user_id = ctx.slotGetString(@backingInt(middleware.Slot.user_id)) orelse "anonymous";
 
     // Generate new ID
     var id_buf: [32]u8 = undefined;
-    const new_id = std.fmt.bufPrint(&id_buf, "todo_{d}", .{std.time.timestamp()}) catch unreachable;
+    const new_id = std.fmt.bufPrint(&id_buf, "todo_{d}", .{zerver.runtime_io.nowSec()}) catch unreachable;
 
     slog.infof("[mutation_create_todo] Creating todo {s}...", .{new_id});
 
     // Simulate DB write latency (slower than read)
     const latency = domain.OperationLatency.write().random();
     slog.infof("[mutation_create_todo] Writing to DB... ({d}ms)", .{latency});
-    std.time.sleep(latency * 1_000_000);
+    zerver.runtime_io.sleepNs(latency * 1_000_000);
 
     slog.infof("[mutation_create_todo] ✓ Created by {s}", .{user_id});
     return .Continue;
@@ -32,19 +32,19 @@ pub fn mutation_create_todo(ctx: *zerver.CtxBase) !zerver.Decision {
 
 /// Mutation: Update existing todo
 pub fn mutation_update_todo(ctx: *zerver.CtxBase) !zerver.Decision {
-    const todo_id = ctx.slotGetString(@intFromEnum(middleware.Slot.todo_id)) orelse {
+    const todo_id = ctx.slotGetString(@backingInt(middleware.Slot.todo_id)) orelse {
         return zerver.fail(domain.makeError(.InvalidInput, "No todo ID", "context"));
     };
 
     // First load the todo
     const read_latency = domain.OperationLatency.read().random();
     slog.infof("[mutation_update_todo] Loading {s}... ({d}ms)", .{ todo_id, read_latency });
-    std.time.sleep(read_latency * 1_000_000);
+    zerver.runtime_io.sleepNs(read_latency * 1_000_000);
 
     // Then save changes
     const write_latency = domain.OperationLatency.write().random();
     slog.infof("[mutation_update_todo] Saving changes... ({d}ms)", .{write_latency});
-    std.time.sleep(write_latency * 1_000_000);
+    zerver.runtime_io.sleepNs(write_latency * 1_000_000);
 
     slog.infof("[mutation_update_todo] ✓ Updated {s}", .{todo_id});
     return .Continue;
@@ -52,14 +52,14 @@ pub fn mutation_update_todo(ctx: *zerver.CtxBase) !zerver.Decision {
 
 /// Mutation: Delete todo
 pub fn mutation_delete_todo(ctx: *zerver.CtxBase) !zerver.Decision {
-    const todo_id = ctx.slotGetString(@intFromEnum(middleware.Slot.todo_id)) orelse {
+    const todo_id = ctx.slotGetString(@backingInt(middleware.Slot.todo_id)) orelse {
         return zerver.fail(domain.makeError(.InvalidInput, "No todo ID", "context"));
     };
 
     // Simulate DB delete latency
     const latency = domain.OperationLatency.write().random();
     slog.infof("[mutation_delete_todo] Deleting {s}... ({d}ms)", .{ todo_id, latency });
-    std.time.sleep(latency * 1_000_000);
+    zerver.runtime_io.sleepNs(latency * 1_000_000);
 
     slog.infof("[mutation_delete_todo] ✓ Deleted {s}", .{todo_id});
     return .Continue;
@@ -85,7 +85,7 @@ pub fn render_deleted(_: *zerver.CtxBase) !zerver.Decision {
 
 /// Render: Output 200 OK after update
 pub fn render_updated(ctx: *zerver.CtxBase) !zerver.Decision {
-    const todo_id = ctx.slotGetString(@intFromEnum(middleware.Slot.todo_id)) orelse "unknown";
+    const todo_id = ctx.slotGetString(@backingInt(middleware.Slot.todo_id)) orelse "unknown";
     slog.infof("[render] Rendering updated item {s}", .{todo_id});
     return zerver.done(.{
         .status = 200,

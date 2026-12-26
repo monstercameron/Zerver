@@ -102,7 +102,7 @@ const ErrorKind = enum {
 
 fn makeError(kind: ErrorKind, what: []const u8, key: []const u8) zerver.types.Error {
     return .{
-        .kind = @intFromEnum(kind),
+        .kind = @backingInt(kind),
         .ctx = .{ .what = what, .key = key },
     };
 }
@@ -125,7 +125,7 @@ fn mw_extract_team(ctx: *zerver.CtxBase) !zerver.Decision {
             };
 
             // Store team in context for downstream middleware/steps
-            try ctx.slotPutString(@intFromEnum(Slot.TeamId), @tagName(team));
+            try ctx.slotPutString(@backingInt(Slot.TeamId), @tagName(team));
             std.debug.print("[mw_extract_team] Team: {s}\n", .{@tagName(team)});
             return .Continue;
         }
@@ -145,7 +145,7 @@ fn mw_auth(ctx: *zerver.CtxBase) !zerver.Decision {
     // For MVP, simulate token parsing with random latency
     const latency_ms = simulateRandomLatency(50, 150);
     std.debug.print("[mw_auth] Simulating token validation ({d}ms)...\n", .{latency_ms});
-    std.time.sleep(latency_ms * 1_000_000); // Convert ms to nanoseconds
+    zerver.runtime_io.sleepNs(latency_ms * 1_000_000); // Convert ms to nanoseconds
 
     // BTS: Validate token format (simplified)
     if (!std.mem.startsWith(u8, auth_header, "Bearer ")) {
@@ -153,7 +153,7 @@ fn mw_auth(ctx: *zerver.CtxBase) !zerver.Decision {
     }
 
     const token = auth_header[7..]; // Skip "Bearer " prefix
-    try ctx.slotPutString(@intFromEnum(Slot.AuthToken), token);
+    try ctx.slotPutString(@backingInt(Slot.AuthToken), token);
     std.debug.print("[mw_auth] Token validated: {s}\n", .{token[0..std.math.min(token.len, 10)]});
 
     return .Continue;
@@ -163,12 +163,12 @@ fn mw_auth(ctx: *zerver.CtxBase) !zerver.Decision {
 fn mw_verify_claims(ctx: *zerver.CtxBase) !zerver.Decision {
     // BTS: In real scenario, decode JWT and verify signature
     // For MVP, extract user ID from token with simulation
-    const token = ctx.slotGetString(@intFromEnum(Slot.AuthToken)) orelse {
+    const token = ctx.slotGetString(@backingInt(Slot.AuthToken)) orelse {
         return zerver.fail(makeError(.Unauthorized, "auth", "no_token"));
     };
 
     const user_id = token[0..std.math.min(token.len, 20)];
-    try ctx.slotPutString(@intFromEnum(Slot.UserId), user_id);
+    try ctx.slotPutString(@backingInt(Slot.UserId), user_id);
 
     std.debug.print("[mw_verify_claims] User: {s}\n", .{user_id});
     return .Continue;
@@ -178,18 +178,18 @@ fn mw_verify_claims(ctx: *zerver.CtxBase) !zerver.Decision {
 fn mw_rate_limit(ctx: *zerver.CtxBase) !zerver.Decision {
     // Extract rate limit key (use user ID if available, otherwise IP)
     const rate_key = blk: {
-        if (ctx.slotGetString(@intFromEnum(Slot.UserId))) |user_id| {
+        if (ctx.slotGetString(@backingInt(Slot.UserId))) |user_id| {
             break :blk user_id;
         } else {
             break :blk ctx.clientIpText();
         }
     };
 
-    try ctx.slotPutString(@intFromEnum(Slot.RateLimitKey), rate_key);
+    try ctx.slotPutString(@backingInt(Slot.RateLimitKey), rate_key);
 
     // BTS: In real scenario, check Redis counter
     // For MVP, accept all (could add random rejection for testing)
-    try ctx.slotPutString(@intFromEnum(Slot.RateLimitOK), "true");
+    try ctx.slotPutString(@backingInt(Slot.RateLimitOK), "true");
 
     std.debug.print("[mw_rate_limit] Rate key: {s} - OK\n", .{rate_key});
     return .Continue;
@@ -203,7 +203,7 @@ fn mw_effect_latency(ctx: *zerver.CtxBase) !zerver.Decision {
 
     var latency_buf: [10]u8 = undefined;
     const latency_str = std.fmt.bufPrint(&latency_buf, "{d}", .{latency}) catch unreachable;
-    try ctx.slotPutString(@intFromEnum(Slot.EffectLatency), latency_str);
+    try ctx.slotPutString(@backingInt(Slot.EffectLatency), latency_str);
 
     std.debug.print("[mw_effect_latency] Baseline: {d}ms\n", .{latency});
     return .Continue;
@@ -219,7 +219,7 @@ fn step_extract_todo_id(ctx: *zerver.CtxBase) !zerver.Decision {
         return zerver.fail(makeError(.InvalidInput, "todo", "missing_id"));
     };
 
-    try ctx.slotPutString(@intFromEnum(Slot.TodoId), todo_id);
+    try ctx.slotPutString(@backingInt(Slot.TodoId), todo_id);
     std.debug.print("[step_extract_todo_id] ID: {s}\n", .{todo_id});
 
     return .Continue;
@@ -237,13 +237,13 @@ fn step_parse_json(_: *zerver.CtxBase) !zerver.Decision {
 fn step_validate_create(ctx: *zerver.CtxBase) !zerver.Decision {
     // BTS: Extract title from parsed JSON
     const title = "Task from request"; // Simplified for MVP
-    const user_id = ctx.slotGetString(@intFromEnum(Slot.UserId)) orelse "unknown";
-    const team_name = ctx.slotGetString(@intFromEnum(Slot.TeamId)) orelse "Unknown";
+    const user_id = ctx.slotGetString(@backingInt(Slot.UserId)) orelse "unknown";
+    const team_name = ctx.slotGetString(@backingInt(Slot.TeamId)) orelse "Unknown";
 
     const team = std.meta.stringToEnum(Team, team_name) orelse .Frontend;
 
     var id_buf: [16]u8 = undefined;
-    const id_str = std.fmt.bufPrint(&id_buf, "todo_{d}", .{std.time.timestamp()}) catch unreachable;
+    const id_str = std.fmt.bufPrint(&id_buf, "todo_{d}", .{zerver.runtime_io.nowSec()}) catch unreachable;
 
     const todo = TodoRecord{
         .id = id_str,
@@ -261,16 +261,16 @@ fn step_validate_create(ctx: *zerver.CtxBase) !zerver.Decision {
 
 /// Step: Load todo from simulated database
 fn step_db_load(ctx: *zerver.CtxBase) !zerver.Decision {
-    const todo_id = ctx.slotGetString(@intFromEnum(Slot.TodoId)) orelse {
+    const todo_id = ctx.slotGetString(@backingInt(Slot.TodoId)) orelse {
         return zerver.fail(makeError(.InvalidInput, "todo", "no_id"));
     };
 
     // Simulate database latency
-    const latency_str = ctx.slotGetString(@intFromEnum(Slot.EffectLatency)) orelse "100";
+    const latency_str = ctx.slotGetString(@backingInt(Slot.EffectLatency)) orelse "100";
     const latency = std.fmt.parseInt(u32, latency_str, 10) catch 100;
 
     std.debug.print("[step_db_load] Loading {s}... (simulating {d}ms latency)\n", .{ todo_id, latency });
-    std.time.sleep(latency * 1_000_000);
+    zerver.runtime_io.sleepNs(latency * 1_000_000);
 
     // BTS: In real DB, this would be a key-value lookup
     // For MVP, return a mock todo
@@ -281,20 +281,20 @@ fn step_db_load(ctx: *zerver.CtxBase) !zerver.Decision {
 
 /// Step: Save todo to simulated database
 fn step_db_save(ctx: *zerver.CtxBase) !zerver.Decision {
-    const todo_id = ctx.slotGetString(@intFromEnum(Slot.TodoId)) orelse {
+    const todo_id = ctx.slotGetString(@backingInt(Slot.TodoId)) orelse {
         return zerver.fail(makeError(.InvalidInput, "todo", "no_id"));
     };
 
     // Simulate database write latency (typically slower than read)
-    const latency_str = ctx.slotGetString(@intFromEnum(Slot.EffectLatency)) orelse "100";
+    const latency_str = ctx.slotGetString(@backingInt(Slot.EffectLatency)) orelse "100";
     const latency = std.fmt.parseInt(u32, latency_str, 10) catch 100;
     const write_latency = latency + simulateRandomLatency(50, 100);
 
     std.debug.print("[step_db_save] Saving {s}... (simulating {d}ms latency)\n", .{ todo_id, write_latency });
-    std.time.sleep(write_latency * 1_000_000);
+    zerver.runtime_io.sleepNs(write_latency * 1_000_000);
 
     // BTS: Mark write acknowledgment
-    try ctx.slotPutString(@intFromEnum(Slot.WriteAck), "true");
+    try ctx.slotPutString(@backingInt(Slot.WriteAck), "true");
 
     std.debug.print("[step_db_save] Saved: {s}\n", .{todo_id});
     return .Continue;
@@ -302,15 +302,15 @@ fn step_db_save(ctx: *zerver.CtxBase) !zerver.Decision {
 
 /// Step: List all todos for team
 fn step_db_list(ctx: *zerver.CtxBase) !zerver.Decision {
-    const team_name = ctx.slotGetString(@intFromEnum(Slot.TeamId)) orelse "Unknown";
+    const team_name = ctx.slotGetString(@backingInt(Slot.TeamId)) orelse "Unknown";
 
     // Simulate database scan latency
-    const latency_str = ctx.slotGetString(@intFromEnum(Slot.EffectLatency)) orelse "100";
+    const latency_str = ctx.slotGetString(@backingInt(Slot.EffectLatency)) orelse "100";
     const latency = std.fmt.parseInt(u32, latency_str, 10) catch 100;
     const scan_latency = latency + simulateRandomLatency(50, 150);
 
     std.debug.print("[step_db_list] Scanning team '{s}' todos... (simulating {d}ms latency)\n", .{ team_name, scan_latency });
-    std.time.sleep(scan_latency * 1_000_000);
+    zerver.runtime_io.sleepNs(scan_latency * 1_000_000);
 
     std.debug.print("[step_db_list] Found 0 todos for {s}\n", .{team_name});
     return .Continue;
@@ -327,7 +327,7 @@ fn step_render_list(_: *zerver.CtxBase) !zerver.Decision {
 
 /// Step: Render single todo as JSON response
 fn step_render_item(ctx: *zerver.CtxBase) !zerver.Decision {
-    const todo_id = ctx.slotGetString(@intFromEnum(Slot.TodoId)) orelse "unknown";
+    const todo_id = ctx.slotGetString(@backingInt(Slot.TodoId)) orelse "unknown";
     std.debug.print("[step_render_item] Rendering {s}\n", .{todo_id});
 
     return zerver.done(.{
@@ -337,7 +337,7 @@ fn step_render_item(ctx: *zerver.CtxBase) !zerver.Decision {
 }
 
 /// Step: Render success with 201 Created
-fn step_render_created(ctx: *zerver.CtxBase) !zerver.Decision {
+fn step_render_created(_: *zerver.CtxBase) !zerver.Decision {
     std.debug.print("[step_render_created] Rendering 201 response\n", .{});
     return zerver.done(.{
         .status = 201,
@@ -360,7 +360,7 @@ fn step_render_no_content(_: *zerver.CtxBase) !zerver.Decision {
 
 fn render_error(ctx: *zerver.CtxBase) !zerver.Decision {
     const error_info = ctx.lastError() orelse makeError(.Internal, "unknown", "");
-    const error_kind: ErrorKind = @enumFromInt(error_info.kind);
+    const error_kind: ErrorKind = @fromBackingInt(error_info.kind);
 
     const status_code = switch (error_kind) {
         .InvalidInput => 400,
@@ -394,7 +394,7 @@ fn render_error(ctx: *zerver.CtxBase) !zerver.Decision {
 /// Generate random latency in milliseconds within range [min_ms, max_ms]
 /// This simulates variable network/database performance
 fn simulateRandomLatency(min_ms: u32, max_ms: u32) u32 {
-    var prng = std.Random.DefaultPrng.init(std.time.timestamp());
+    var prng = std.Random.DefaultPrng.init(@intCast(zerver.runtime_io.nowSec()));
     const random = prng.random();
     const range = max_ms - min_ms;
     const offset = random.intRangeLessThan(u32, 0, range);
@@ -405,10 +405,9 @@ fn simulateRandomLatency(min_ms: u32, max_ms: u32) u32 {
 // MAIN: Server setup with team-scoped routes
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    zerver.runtime_io.setGlobalIo(init.io);
+    const allocator = init.gpa;
 
     std.debug.print("\n╔════════════════════════════════════════════════════╗\n", .{});
     std.debug.print("║     Zerver Advanced: Multi-Team Todo CRUD          ║\n", .{});

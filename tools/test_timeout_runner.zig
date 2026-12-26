@@ -1,40 +1,42 @@
+// tools/test_timeout_runner.zig
 const std = @import("std");
 
-const timeout_ns: u64 = 3 * std.time.ns_per_min;
-const timeout_seconds: u64 = timeout_ns / std.time.ns_per_s;
-const poll_interval_ns: u64 = 50 * std.time.ns_per_ms;
+const timeout_ns: i96 = 3 * std.time.ns_per_min;
+const timeout_seconds: u64 = 3 * 60;
+const poll_interval_ns: i96 = 50 * std.time.ns_per_ms;
 
 const Watchdog = struct {
+    io: std.Io,
     child: *std.process.Child,
-    mutex: std.Thread.Mutex = .{},
+    mutex: std.Io.Mutex = .init,
     done: bool = false,
     timed_out: bool = false,
 };
 
 fn watchdogMain(ctx: *Watchdog) void {
-    var elapsed: u64 = 0;
+    var elapsed: i96 = 0;
     while (elapsed < timeout_ns) {
         const remaining = timeout_ns - elapsed;
         const step = if (remaining < poll_interval_ns) remaining else poll_interval_ns;
-        std.Thread.sleep(step);
+        std.Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .{ .nanoseconds = step } }, ctx.io) catch {};
 
-        ctx.mutex.lock();
+        ctx.mutex.lockUncancelable(ctx.io);
         const finished = ctx.done;
-        ctx.mutex.unlock();
+        ctx.mutex.unlock(ctx.io);
 
         if (finished) return;
         elapsed += step;
     }
 
-    ctx.mutex.lock();
+    ctx.mutex.lockUncancelable(ctx.io);
     if (ctx.done) {
-        ctx.mutex.unlock();
+        ctx.mutex.unlock(ctx.io);
         return;
     }
     ctx.timed_out = true;
-    ctx.mutex.unlock();
+    ctx.mutex.unlock(ctx.io);
 
-    _ = ctx.child.kill() catch {};
+    ctx.child.kill(ctx.io);
 }
 
 fn usage() noreturn {
@@ -42,40 +44,28 @@ fn usage() noreturn {
     std.process.exit(1);
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
 
-    var args_iter = try std.process.argsWithAllocator(allocator);
-    defer args_iter.deinit();
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len < 2) usage();
 
-    _ = args_iter.next() orelse usage();
-    const command = args_iter.next() orelse usage();
+    var child = try std.process.spawn(io, .{
+        .argv = args[1..],
+        .stdin = .inherit,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    });
 
-    var child_args = std.ArrayListUnmanaged([]const u8){};
-    defer child_args.deinit(allocator);
-    try child_args.append(allocator, command);
-    while (args_iter.next()) |arg| {
-        try child_args.append(allocator, arg);
-    }
-
-    const argv = child_args.items;
-    var child = std.process.Child.init(argv, allocator);
-    child.stdin_behavior = .Inherit;
-    child.stdout_behavior = .Inherit;
-    child.stderr_behavior = .Inherit;
-
-    try child.spawn();
-
-    var watchdog = Watchdog{ .child = &child };
+    var watchdog = Watchdog{ .io = io, .child = &child };
     const watchdog_thread = try std.Thread.spawn(.{}, watchdogMain, .{&watchdog});
 
-    const term = child.wait() catch |err| {
-        watchdog.mutex.lock();
+    const term = child.wait(io) catch |err| {
+        watchdog.mutex.lockUncancelable(io);
         watchdog.done = true;
         const was_timeout = watchdog.timed_out;
-        watchdog.mutex.unlock();
+        watchdog.mutex.unlock(io);
         watchdog_thread.join();
         if (was_timeout) {
             std.log.err("process timed out after {d} seconds", .{timeout_seconds});
@@ -84,10 +74,10 @@ pub fn main() !void {
         return err;
     };
 
-    watchdog.mutex.lock();
+    watchdog.mutex.lockUncancelable(io);
     watchdog.done = true;
     const timed_out = watchdog.timed_out;
-    watchdog.mutex.unlock();
+    watchdog.mutex.unlock(io);
     watchdog_thread.join();
 
     if (timed_out) {
@@ -95,19 +85,21 @@ pub fn main() !void {
         std.process.exit(124);
     }
 
+    _ = allocator;
+
     switch (term) {
-        .Exited => |code| {
+        .exited => |code| {
             std.process.exit(code);
         },
-        .Signal => |sig| {
-            std.log.err("process terminated by signal {d}", .{sig});
+        .signal => |sig| {
+            std.log.err("process terminated by signal {d}", .{@backingInt(sig)});
             std.process.exit(1);
         },
-        .Stopped => |sig| {
-            std.log.err("process stopped by signal {d}", .{sig});
+        .stopped => |sig| {
+            std.log.err("process stopped by signal {d}", .{@backingInt(sig)});
             std.process.exit(1);
         },
-        .Unknown => |value| {
+        .unknown => |value| {
             std.log.err("process terminated with unknown status {d}", .{value});
             std.process.exit(1);
         },

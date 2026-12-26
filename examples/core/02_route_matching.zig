@@ -4,10 +4,9 @@ const std = @import("std");
 const zerver = @import("zerver");
 const slog = @import("src/zerver/observability/slog.zig");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    zerver.runtime_io.setGlobalIo(init.io);
+    const allocator = init.gpa;
 
     // Create a router
     var router = zerver.Router.init(allocator);
@@ -48,25 +47,24 @@ pub fn main() !void {
     for (test_cases) |tc| {
         if (try router.match(tc.method, tc.path, arena.allocator())) |m| {
             if (tc.should_match) {
-                var line = std.ArrayList(u8).init(std.heap.page_allocator);
-                defer line.deinit();
+                var line: std.ArrayList(u8) = .empty;
+                defer line.deinit(allocator);
 
-                var writer = line.writer(std.heap.page_allocator);
-                try writer.print("✓ {s} {s}", .{ @tagName(tc.method), tc.path });
+                try line.print(allocator, "✓ {s} {s}", .{ @tagName(tc.method), tc.path });
 
                 var iter = m.params.iterator();
                 var first = true;
                 while (iter.next()) |entry| {
                     if (first) {
-                        try writer.writeAll(" [params: ");
+                        try line.appendSlice(allocator, " [params: ");
                         first = false;
                     } else {
-                        try writer.writeAll(", ");
+                        try line.appendSlice(allocator, ", ");
                     }
-                    try writer.print("{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* });
+                    try line.print(allocator, "{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* });
                 }
                 if (!first) {
-                    try writer.writeByte(']');
+                    try line.append(allocator, ']');
                 }
 
                 slog.infof("{s}", .{line.items});

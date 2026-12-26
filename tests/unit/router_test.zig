@@ -12,11 +12,11 @@ fn makeSpec() zerver.RouteSpec {
 }
 
 test "router matches literal, param, and wildcard patterns" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    var router = try zerver.router.Router.init(allocator);
+    var router = try zerver.Router.init(allocator);
     defer router.deinit();
 
     try router.addRoute(zerver.Method.GET, "/static", makeSpec());

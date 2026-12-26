@@ -35,12 +35,16 @@ Thumbs.db
 *.stackdump
 
 # Logs and Debug Files
+logs/
 *.log
 *.debug
 debug.log
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+
+# Generated DLL glue files
+.*_dll_gen.zig
 
 # Environment and Config Files
 .env

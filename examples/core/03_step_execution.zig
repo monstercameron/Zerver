@@ -127,10 +127,9 @@ fn step_error(ctx: *zerver.CtxBase) !zerver.Decision {
     return zerver.fail(zerver.ErrorCode.NotFound, "item", "123");
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    zerver.runtime_io.setGlobalIo(init.io);
+    const allocator = init.gpa;
 
     // Create executor
     var executor = zerver.Executor.init(allocator, mockEffectHandler);

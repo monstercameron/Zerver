@@ -48,14 +48,14 @@ pub fn mw_authenticate(ctx: *zerver.CtxBase) !zerver.Decision {
     const latency_config = domain.OperationLatency{ .min_ms = 10, .max_ms = 50 };
     const latency = latency_config.random();
     slog.infof("[auth] Validating token... ({d}ms)", .{latency});
-    std.time.sleep(latency * 1_000_000);
+    zerver.runtime_io.sleepNs(latency * 1_000_000);
 
     // Store token for downstream use
-    try ctx.slotPutString(@intFromEnum(Slot.auth_token), token);
+    try ctx.slotPutString(@backingInt(Slot.auth_token), token);
 
     // Extract user ID from token (simplified: use first 10 chars)
     const user_id = token[0..std.math.min(token.len, 10)];
-    try ctx.slotPutString(@intFromEnum(Slot.user_id), user_id);
+    try ctx.slotPutString(@backingInt(Slot.user_id), user_id);
 
     slog.infof("[auth] ✓ User {s} authenticated", .{user_id});
     return .Continue;
@@ -63,10 +63,10 @@ pub fn mw_authenticate(ctx: *zerver.CtxBase) !zerver.Decision {
 
 /// Middleware: Apply rate limiting
 pub fn mw_rate_limit(ctx: *zerver.CtxBase) !zerver.Decision {
-    const user_id = ctx.slotGetString(@intFromEnum(Slot.user_id)) orelse "anonymous";
+    const user_id = ctx.slotGetString(@backingInt(Slot.user_id)) orelse "anonymous";
 
     // Store rate limit key for later checks
-    try ctx.slotPutString(@intFromEnum(Slot.rate_limit_key), user_id);
+    try ctx.slotPutString(@backingInt(Slot.rate_limit_key), user_id);
 
     // BTS: In real implementation, check Redis counter
     // For MVP, accept all requests
@@ -81,7 +81,7 @@ pub fn mw_operation_latency(ctx: *zerver.CtxBase) !zerver.Decision {
 
     var latency_buf: [10]u8 = undefined;
     const latency_str = std.fmt.bufPrint(&latency_buf, "{d}", .{latency}) catch unreachable;
-    try ctx.slotPutString(@intFromEnum(Slot.operation_latency), latency_str);
+    try ctx.slotPutString(@backingInt(Slot.operation_latency), latency_str);
 
     slog.infof("[latency] Baseline: {d}ms", .{latency});
     return .Continue;
@@ -95,6 +95,6 @@ pub fn mw_logging(ctx: *zerver.CtxBase) !zerver.Decision {
 
 /// Utility: Get operation latency from context or use default
 pub fn getOperationLatency(ctx: *zerver.CtxBase) u32 {
-    const latency_str = ctx.slotGetString(@intFromEnum(Slot.operation_latency)) orelse "50";
+    const latency_str = ctx.slotGetString(@backingInt(Slot.operation_latency)) orelse "50";
     return std.fmt.parseInt(u32, latency_str, 10) catch 50;
 }

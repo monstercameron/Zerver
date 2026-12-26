@@ -3,17 +3,16 @@ const std = @import("std");
 const html = @import("html.zig");
 
 fn renderToString(node: anytype, allocator: std.mem.Allocator) ![]u8 {
-    var buffer = std.ArrayListUnmanaged(u8){};
-    defer buffer.deinit(allocator);
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
 
-    const writer = buffer.writer(allocator);
-    try node.render(writer);
+    try node.render(&out.writer);
 
-    return try buffer.toOwnedSlice(allocator);
+    return try out.toOwnedSlice();
 }
 
 test "html renderer: basic nesting produces expected markup" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -32,7 +31,7 @@ test "html renderer: basic nesting produces expected markup" {
 }
 
 test "html renderer: attributes handle strings, numbers, and booleans" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -52,7 +51,7 @@ test "html renderer: attributes handle strings, numbers, and booleans" {
 }
 
 test "html renderer: generated tag helpers cover diverse elements" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -78,7 +77,7 @@ test "html renderer: generated tag helpers cover diverse elements" {
 }
 
 test "html renderer: runtime text escapes special characters" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -99,7 +98,7 @@ test "html renderer: runtime text escapes special characters" {
 }
 
 test "html renderer: attributes escape special characters" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

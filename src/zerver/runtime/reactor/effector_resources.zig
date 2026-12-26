@@ -4,10 +4,11 @@
 /// Does NOT depend on core types (Step, Decision, etc.) - no circular dependency
 
 const std = @import("std");
-const config_mod = @import("runtime_config");
+const config_mod = @import("../config.zig");
 const job_system = @import("job_system.zig");
 const effectors = @import("effectors.zig");
 const libuv = @import("libuv.zig");
+const runtime_io = @import("../io.zig");
 
 const AtomicOrder = std.builtin.AtomicOrder;
 
@@ -134,7 +135,6 @@ pub const EffectorResources = struct {
             .loop = &self.loop,
             .jobs = &self.effector_jobs,
             .compute_jobs = null,
-            .accelerator_jobs = null,
             .kv_cache = null,
             .task_system = null,
         };
@@ -150,7 +150,7 @@ fn loopThreadMain(self: *EffectorResources) void {
     while (self.loop_should_run.load(AtomicOrder.seq_cst)) {
         const active = self.loop.run(.once);
         if (!active) {
-            std.Thread.sleep(1 * std.time.ns_per_ms);
+            runtime_io.sleepMs(1);
         }
     }
 

@@ -1,9 +1,7 @@
 // src/zerver/runtime/reactor/libuv.zig
 const std = @import("std");
 
-const c = @cImport({
-    @cInclude("uv.h");
-});
+const c = @import("uv_c");
 
 pub const Error = error{
     LoopInitFailed,

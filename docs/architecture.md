@@ -1,162 +1,143 @@
 # Zerver Architecture
 
-This document explains how the Zerver framework is structured, how a request flows through the system, and where the major subsystems live in the repository. It aims to give contributors and operators enough context to reason about the runtime, extend core features, and debug behaviour.
+This document explains how Zerver is structured on **Zig 0.17.1**, how requests flow through pure steps and the impure runtime, and where each subsystem lives. For exact signatures and types, see [**`docs/API.md`**](API.md).
 
 ---
 
-## High-Level Design
+## Core Thesis: Observability as Architecture
 
-Zerver is a step-oriented HTTP backend framework written in Zig. Application logic is authored as **pure steps** that operate on a request context and return **Decisions**. Decisions tell the runtime whether to continue, finish, fail, or enlist the runtime to execute side effects (database calls, HTTP requests, file access, etc.). The runtime is responsible for:
+Zerver separates **pure business logic** from **impure runtime operations**:
 
-- **Context management** - typed slot storage, lifecycle hooks, request metadata (`src/zerver/core/ctx.zig`).
-- **Routing and orchestration** - registering routes/flows, invoking step chains, handling continuations (`src/zerver/impure/server.zig`, `src/zerver/routes/router.zig`).
-- **Effect execution** - running requested effects synchronously (MVP) and wiring results back into the context (`src/zerver/impure/executor.zig`).
-- **Observability** - structured logging (`slog`) and timeline-style tracing (`src/zerver/observability`).
-- **Runtime plumbing** - socket management, HTTP framing, platform shims (`src/zerver/runtime`).
+1. **Pure Steps** operate on `*CtxBase` or a compile-time access-controlled `*CtxView(...)`. They **never** receive Zig 0.17.1's `std.Io` handle and cannot perform ambient filesystem, clock, network, or database I/O.
+2. **Explicit Decisions** (`Continue`, `need`, `Done`, `Fail`) tell the runtime exactly what happens next. Side effects are data (`Effect` values inside `Decision.need`), not hidden calls.
+3. **Impure Runtime** (`zerver.runtime_io`) owns `std.Io`, clocks, mutexes/conditions, HTTP transport, SQLite/libuv execution, structured logging, tracing, and OpenTelemetry export.
 
-The structure enforces a strict separation between pure decision logic and impure runtime operations. This allows the same step code to run in tests, simulated replays, or a future asynchronous executor without changes.
-
-The current codebase focuses on validating this programming model. Networking, effect handlers, and persistence are intentionally minimal: `Server.handleRequest` accepts raw HTTP text, the bundled examples simulate database behaviour, and the runtime listener is stubbed out. Phase-2 tasks connect these pieces into a production-quality stack without changing the step-based API.
+Because every step transition and every effect flows through the runtime, **traces, X-ray timelines, and OpenTelemetry spans emerge automatically from execution**.
 
 ---
 
 ## Module Map
 
-| Area | Description | Key Files |
-|------|-------------|-----------|
-| **Library Entry Point** | Public exports consumed by applications. Re-exports core types, helpers, server APIs. | `src/zerver/root.zig` |
-| **Core** | Pure data structures and helpers for writing steps. Includes `CtxBase`, `CtxView`, `Decision`, `Effect`, retry/backoff policies, error renderer helpers, and the request test harness. | `src/zerver/core/ctx.zig`, `src/zerver/core/types.zig`, `src/zerver/core/core.zig`, `src/zerver/core/error_renderer.zig`, `src/zerver/core/reqtest.zig` |
-| **Impure Runtime** | Orchestrates steps, handles routing, executes effects. MVP server uses `handleRequest` with caller-supplied bytes; `Server.listen` still logs a stub message. | `src/zerver/impure/server.zig`, `src/zerver/impure/executor.zig` |
-| **Routing** | Path/method lookup and route registration. Produces before/step chains consumed by the server. | `src/zerver/routes/router.zig` |
-| **Observability** | Structured logging shim and in-memory tracer that records step/effect events and emits JSON traces. | `src/zerver/observability/slog.zig`, `src/zerver/observability/tracer.zig` |
-| **Runtime (Phase-2)** | Network listeners, HTTP request/response framing, platform-specific socket helpers. Implemented prototypes waiting to be wired into the main server loop. | `src/zerver/runtime/listener.zig`, `src/zerver/runtime/handler.zig`, `src/zerver/runtime/platform/windows_sockets.zig` |
-| **Features** | Example feature implementations (todos, blog, hello). Demonstrate Ctx usage, effects, middleware, and routing patterns. | `src/features/**` |
-| **Bootstrap** | Future entry points meant to wire the runtime into applications (currently stubs). | `src/zerver/bootstrap/init.zig` |
-
-Supporting documentation in `docs/*` dives into specific areas (e.g., `IMPLEMENTATION_SUMMARY.md`, `HTTP_REQUEST_HANDLING.md`). This architecture document ties those viewpoints together.
+| Area | Responsibility | Key Files |
+| --- | --- | --- |
+| **Public API Entry** | Re-exports all stable modules and types consumed by applications. | `src/zerver/root.zig` |
+| **Core (Pure)** | `CtxBase`, `CtxView`, `SlotSchema`, `step`, `Decision`, `Effect`, `Need`, `Retry`, `Timeout`, `AdvancedRetryPolicy`, `Compensation`, static/runtime pipeline validation, `CircuitBreaker`, `ErrorRenderer`, `ReqTest`. | `src/zerver/core/` |
+| **Routing** | Generic `Router(HandlerType)` supporting literal, `:param`, and wildcard segments with priority ordering. | `src/zerver/routes/router.zig`, `src/zerver/routes/types.zig` |
+| **Impure Server & Executor** | HTTP request parsing, pipeline orchestration, SSE helpers, effect execution, and `X-Zerver-Trace` export. | `src/zerver/impure/server.zig`, `src/zerver/impure/executor.zig` |
+| **Runtime I/O Bridge** | Centralized Zig 0.17.1 `std.Io` bridge (`setGlobalIo`, `io`, clocks, sleep, `Mutex`, `Condition`). | `src/zerver/runtime/io.zig` |
+| **Reactor** | Vendored `libuv` bindings, `JoinState`, `JobSystem`, `TaskSystem`, `EffectDispatcher`, `SagaLog`, resource bundles. | `src/zerver/runtime/reactor/` |
+| **Observability** | `Tracer` (`formatTimeline`, `toJson`), `Telemetry` event bus, `OtelExporter` with threshold-based span promotion, `slog`. | `src/zerver/observability/` |
+| **SQL** | Backend-agnostic `db.Driver`/`Connection`/`Statement`, `SelectBuilder` AST/renderer, vendored SQLite3 driver (`SQLITE_ENABLE_JSON1`, `SQLITE_THREADSAFE=1`). | `src/zerver/sql/` |
+| **Plugins & Hot Reload** | `AtomicRouter`, `RouterLifecycle`, `DLL` loader, version draining, cross-platform `FileWatcher` (`kqueue` / `inotify` / Windows snapshot polling). | `src/zerver/plugins/` |
+| **Multi-Process IPC** | `IPCRequest` / `IPCResponse` / `IPCError`, canonical 7-field `dll_abi.ServerAdapter`, `zingest`, and `zupervisor`. | `src/zerver/ipc/`, `src/zingest/`, `src/zupervisor/` |
 
 ---
 
 ## Core Concepts
 
-### Context (`CtxBase` and `CtxView`)
+### Slots, `SlotSchema` & `CtxView`
 
-- `CtxBase` holds per-request state: HTTP metadata, slot storage (`std.AutoHashMap` keyed by slot enum tags), tracing buffers, exit callbacks, and the last error. Steps receive this context (or a typed view) and can inspect/modify it.
-- Slot helpers (`slotPutString`, `slotGetString`, etc.) are used by the executor to wire effect results into the context. TODOs in `ctx.zig` highlight unfinished compile-time enforcement for `CtxView` reads/writes (currently return `error.NotImplemented`). Runtime slot access is already functional via `CtxBase`.
-- `CtxView(spec)` generates a wrapper struct to enforce allowed reads/writes at compile time. The compiler will reject steps that access slots outside the declared spec. The runtime backing store is still TODO, which is called out explicitly with comments.
+- Per-request state is stored in `CtxBase.slots` (`std.AutoHashMap(u32, *anyopaque)`).
+- `SlotSchema(SlotEnum, slotTypeFn)` binds a slot enum to its type mapping function, converts tags to `u32` via `@backingInt`, and verifies exhaustiveness at compile time via `@fromBackingInt`.
+- `CtxView(.{ .slotTypeFn, .reads, .writes, .allow_write_read = true })` enforces read/write permissions at compile time:
+  - Calling `require()`, `optional()`, or `put()` on an undeclared slot is a `@compileError`.
+  - Setting `allow_write_read = false` strictly separates `.reads` from `.writes`.
+- `zerver.step(name, F)` accepts either `fn (*CtxBase) !Decision` or `fn (*CtxView(...)) !Decision`, generating a typed trampoline and exporting `__reads` / `__writes` slot IDs onto `types.Step`.
 
-### Steps and Decisions
+### Static & Runtime Pipeline Validation
 
-- Steps are wrapped via `core.step(name, fn)` into `types.Step` records. Each step exposes a `call` trampoline that accepts `*CtxBase`.
-- A step returns a `Decision`:
-  - `.Continue` -> next step.
-  - `.Done(Response)` -> short-circuit with a response.
-  - `.Fail(Error)` -> propagate error (rendered by error renderer/server).
-  - `.need(Need)` -> request runtime-managed effects, with `Need.effects`, `Need.mode`, `Need.join`, and a `continuation` callback.
+Because `Step` carries its declared `reads` and `writes` slot IDs, Zerver validates pipelines **before traffic ever hits them**:
 
-### Effects and Policies
+- `comptimeValidatePipeline(&steps)` / `comptimeValidatePipelineWithOptions(&steps, opts)` reject read-before-write (and optional duplicate-writer) mistakes at compile time.
+- `validatePipeline(steps)` checks ordering with zero heap allocations at runtime.
+- `validatePipelineDetailed(allocator, steps, opts)` returns the full list of `ValidationIssue` records.
 
-- `types.Effect` captures desired I/O (HTTP, DB, file). Each effect carries a slot token telling the executor where to stash results in the context.
-- Retry, timeout, backoff, and idempotency fields live alongside effect definitions. The default `Executor.defaultEffectHandler` is deliberately trivial; applications provide a real handler during `Server.init`.
-- TODOs in `types.zig` note future support for streaming responses and RFC-aligned method extensibility. Until real integrations land, the examples simulate results to showcase orchestration and tracing.
+### Decisions, Effects & Continuations
+
+Every step returns a `Decision`:
+- `.Continue` — advance to the next step.
+- `.need(Need)` — ask the runtime to execute `effects` under `mode` (`.Sequential` or `.Parallel`) and `join` (`.all`, `.all_required`, `.any`, `.first_success`), optionally attaching `compensations` and a `continuation` callback.
+- `.Done(Response)` — short-circuit with a complete or streaming HTTP response.
+- `.Fail(Error)` — fail with structured `{ kind, ctx: { what, key } }` handed to `config.on_error`.
+
+`Effect` covers HTTP (all 9 methods), TCP, gRPC, WebSocket, database (`db_get`, `db_put`, `db_del`, `db_query`, `db_scan`), JSON file I/O, compute/accelerator tasks, and KV cache operations.
 
 ---
 
 ## Request Lifecycle
 
-### 1. Transport (future runtime integration)
+```mermaid
+flowchart LR
+    Req["HTTP Request"] --> Parse["Parse & Normalize"]
+    Parse --> Route["Router / AtomicRouter Match"]
+    Route --> Ctx["Init CtxBase + Tracer / Telemetry"]
+    Ctx --> GlobalBefore["Global before Steps"]
+    GlobalBefore --> RouteBefore["Route before Steps"]
+    RouteBefore --> Main["Main Steps"]
+    Main --> Exec{"Decision"}
+    Exec -->|".need"| Effects["Effect Handler / Reactor"]
+    Effects --> Cont["Continuation Step"]
+    Cont --> Exec
+    Exec -->|".Done / .Fail"| Resp["Format Response + X-Zerver-Trace"]
+    Resp --> Emit["Emit Telemetry / OTLP Spans"]
+```
 
-`src/zerver/runtime/listener.zig` and `handler.zig` contain a blocking HTTP/1.1 implementation: it accepts TCP connections, implements keep-alive, parses requests (including chunked bodies), and writes responses. These modules are not yet wired into the public API—`Server.listen` logs a message and expects callers to drive `handleRequest` manually. Phase-2 work will:
-
-1. Replace the stubbed `listen` path with the runtime listener.
-2. Introduce a proactor/event-loop so effect execution and socket IO no longer block worker threads.
-3. Harden the parser for the full RFC surface (transfer-encodings, header folding, robustness tests).
-
-### 2. Server handleRequest
-
-Applications call `Server.handleRequest(req_bytes, allocator)` directly (typically from tests, examples, or an external harness). The flow inside `src/zerver/impure/server.zig`:
-
-1. **Parse** - `parseRequest` performs a lightweight split of the HTTP text into method, path, headers, and body. It purposefully punts on edge cases (query parsing is TODO, header normalization is basic) so the focus stays on orchestration.
-2. **Route Lookup** - `router.findRoute` resolves the request to either a REST route or a flow based on method/path or slug.
-3. **Context Setup** - A fresh `CtxBase` is built, storing request metadata, allocating slot/hash maps, and hooking trace buffers.
-4. **Tracing** - A `Tracer` instance is initialised per request. Step/effect execution records start/end events for later JSON export (`X-Zerver-Trace` header).
-5. **Pipeline Execution** - `executePipeline` runs:
-   - global middleware (`Server.use`)
-   - route-specific `before` chain
-   - main steps
-
-   Each step executes via `Executor.executeStepWithTracer`, which wraps the typed function pointer, handles errors, and records trace markers.
-6. **Decision Handling** - The final `Decision` is passed to `renderResponse`. `.Done` responses are reused, `.Fail` delegates to `config.on_error`, `.Continue` defaults to `200 OK`.
-7. **Trace Export** - `httpResponse` serialises status line/headers and attaches `X-Zerver-Trace` with JSON produced by `Tracer.toJson`.
-
-### 3. Executor and Effects
-
-When a step returns `.need`, `Executor.executeNeed`:
-
-1. Iterates requested effects, logs start events, and calls the configured effect handler (`Server.init` accepts a function pointer supplied by the application).
-2. On success, stores data into context slots via `CtxBase.slotPutString`. On failure, marks the context's `last_error`.
-3. Applies join strategy (currently all strategies collapse to "run all effects sequentially" in the MVP).
-4. If required effects fail, returns `.Fail`; otherwise, invokes the continuation step pointer with the same context (`executeStepInternal` recursion).
-
-The default effect handler (`defaultEffectHandler`) just returns success; real applications inject their own implementations for HTTP/DB/etc. The MVP executor runs all effects sequentially irrespective of join mode—future work (tracked in `docs/TODO.md`) introduces parallel dispatch, backpressure, circuit breakers, and OTLP telemetry so production handlers can take advantage of richer scheduling.
+1. **Parse & Route:** `Server.handleRequest` parses the HTTP request, normalizes headers, and resolves the route (or flow) via `Router`.
+2. **Context & Observability Setup:** Creates per-request `CtxBase`, initializes `Tracer` and `Telemetry`, and records `requestStart`.
+3. **Pipeline Execution:** Runs `global_before`, route `before`, and route `steps` sequentially through `Executor`.
+4. **Effects & Continuations:** When a step returns `.need`, `Executor` runs the declared effects (storing results via `CtxBase.slotPutString` or recording `last_error`), applies join semantics, and resumes the continuation step if provided.
+5. **Response & Trace Export:** `.Done` formats the HTTP response; `.Fail` invokes `config.on_error`. `Tracer.toJson` encodes the captured trace into `X-Zerver-Trace`, and `Tracer.formatTimeline` renders the human-readable X-ray timeline.
 
 ---
 
-## Observability Pipeline
+## Built-In Observability
 
-- **Structured Logging (`slog`)** - `src/zerver/observability/slog.zig` wraps log levels and attribute helpers. Logging is used throughout the runtime to provide context-rich diagnostics.
-- **Tracer** - `Tracer` records step/effect start/end events with timestamps and durations. After the pipeline completes, `Tracer.toJson` produces a timeline embedded in HTTP responses. TODOs in the code call out missing attribute printing and planned OTLP/trace replay integrations.
-- **Trace TODOs** - `docs/TODO.md` now includes tasks to define span naming conventions, enrich attributes, wire OTLP exporters, expose configuration toggles, and document collector setup. These feed into the architecture roadmap for comprehensive observability.
-
----
-
-## Example Data Path and Tests
-
-`examples/todo_crud.zig` wires the framework together with simulated database effects—it provides its own `effectHandler` that returns canned JSON for reads and a success marker for writes. This keeps the spotlight on orchestration, tracing, and middleware composition. Real deployments should swap in effect handlers that call actual databases or services (for example, a Postgres client that respects retries and idempotency keys). The `src/zerver/core/reqtest.zig` harness supports running pipelines in memory so these handlers can be validated with deterministic inputs. Expanding the examples to cover real persistence, authentication, configuration, and deployment stories is a key next step on the roadmap.
+- **`slog`** (`src/zerver/observability/slog.zig`): Thread-safe structured logger supporting `TextHandler` and `JSONHandler`.
+- **`Tracer`** (`src/zerver/observability/tracer.zig`): Captures request, step, effect, need, continuation, and job lifecycle events using `runtime_io.monotonicMs()`, exporting both compact JSON (`toJson`) and human-readable X-ray timelines (`formatTimeline`).
+- **`Telemetry`** (`src/zerver/observability/telemetry.zig`): Pub/sub event bus with a `Subscriber` vtable decoupling producers from exporters.
+- **`OtelExporter`** (`src/zerver/observability/otel.zig`): Exports OTLP JSON spans and promotes internal job wait/park episodes into dedicated `INTERNAL` spans only when they exceed `promote_queue_threshold_ms` or `promote_park_threshold_ms` (both default `5ms`).
 
 ---
 
-## Example Features
+## Multi-Process Hot Reload Architecture
 
-Under `src/features`, Zerver includes runnable samples that exercise the framework:
+```mermaid
+flowchart LR
+    Client["HTTP Client"] --> Zingest["zingest<br/>(HTTP Ingress)"]
+    Zingest <-->|"IPC (ZERVER_IPC_ADDR)<br/>UDS on POSIX / TCP on Windows"| Zupervisor["zupervisor<br/>(Supervisor + AtomicRouter)"]
+    Watcher["FileWatcher<br/>(kqueue / inotify / Win poll)"] --> Zupervisor
+    Zupervisor -->|"7-field extern struct<br/>dll_abi.ServerAdapter"| DLL["Feature DLLs"]
+```
 
-- **Todos**: Demonstrates CRUD flows, middleware, slot usage, and effects.
-- **Blog**: Shows multi-step orchestration with custom types and effect combinations.
-- **Hello**: Minimal "hello world" pipeline.
-
-Each feature registers routes via the exported `Server` API and uses `core.step` to define logic. These files serve as reference implementations aligning with the architecture described above.
+- **`zingest`** owns public HTTP sockets so a crash inside feature code cannot drop ingress.
+- **`zupervisor`** watches `ZERVER_FEATURE_DIR` (default `zig-out/lib`) via `FileWatcher`, loads updated shared libraries against the ABI-checked 7-field `dll_abi.ServerAdapter`, and performs lock-free route swaps with `AtomicRouter`.
+- **Cross-platform IPC** uses `ZERVER_IPC_ADDR` (with `ZERVER_IPC_SOCKET` fallback): Unix domain sockets on POSIX and TCP loopback on Windows.
 
 ---
 
-## Roadmap Notes & Gaps
+## Implemented vs. Roadmap
 
-Open TODOs captured in code and `docs/TODO.md` directly influence architectural evolution:
-
-- **Transport** - Implement the real TCP listener, keep-alive policies, query parsing, and integrate `runtime/*` with `Server.listen`.
-- **Scheduler** - Design and build the proactor/event loop, priority queues, backpressure, and circuit breaker enforcement for resilient throughput.
-- **CtxView Runtime** - Finish slot storage for typed views (`ctx.zig` TODOs) so compile-time guarantees are backed by runtime storage.
-- **HTTP Compliance** - Align timeout handling, header parsing, and streaming responses with RFC 9110/9112.
-- **Telemetry** - Deliver OTLP exporters, trace replay tooling, configuration surfaces, and document external collector setup.
-- **Production Guides** - Provide Quickstart, testing, deployment, and performance docs that walk developers from the MVP examples to production services.
-
-These gaps are intentional placeholders; the MVP focuses on proving the step/decision model while leaving space for Phase-2 features and documentation that explain how to run the framework against real infrastructure.
+| Subsystem | Current State |
+| --- | --- |
+| Zig 0.17.1 migration & `std.Io` isolation (`runtime_io`) | ✅ Implemented |
+| `SlotSchema`, compile-time `CtxView`, `comptimeValidatePipeline`, `validatePipelineDetailed` | ✅ Implemented |
+| `Tracer` (`formatTimeline` + `toJson`), `Telemetry`, `OtelExporter` span promotion, `slog` | ✅ Implemented |
+| `Router`, `AtomicRouter`, `Server`, `CircuitBreaker`, `ReqTest` | ✅ Implemented |
+| Vendored `sqlite3` driver + `SelectBuilder` + `examples/blog_crud.zig` (`--smoke` + live server) | ✅ Implemented |
+| Reactor primitives (`libuv_reactor`, `JobSystem`, `TaskSystem`, `JoinState`, `EffectDispatcher`, `SagaLog`) | ✅ Implemented |
+| Multi-process hot reload (`zingest`, `zupervisor`, `ZERVER_IPC_ADDR`, `dll_abi`, `FileWatcher`) | ✅ Implemented |
+| Full non-blocking async event loop across all effect executors | 🚧 Roadmap |
+| Priority-based work-stealing scheduler | 🚧 Roadmap |
+| Automatic end-to-end saga rollback orchestration | 🚧 Roadmap |
+| Zero-copy shared memory transport for OOP plugins | 🚧 Roadmap |
+| Deterministic production trace replay | 🚧 Roadmap |
 
 ---
 
 ## How to Navigate the Codebase
 
-1. Start with `src/zerver/root.zig` to see exposed APIs.
-2. Examine `src/features/todos` for a full example of defining steps, effects, and routes.
-3. Follow `Server.handleRequest` to understand routing, context initialisation, and pipeline execution.
-4. Dive into `Executor` to see how `.need` decisions are satisfied and how effect results flow back into slots.
-5. Explore `docs/HTTP_REQUEST_HANDLING.md` and `docs/IMPLEMENTATION_SUMMARY.md` for deeper dives into specialised areas.
-
-The combination of this architecture doc and the existing docs should provide a comprehensive mental model for extending or integrating Zerver.
-
----
-
-## Summary
-
-Zerver splits pure business logic from runtime execution. Steps describe "what should happen"; the runtime handles "how it happens" (I/O, scheduling, tracing, HTTP plumbing). The framework currently ships with a synchronous MVP executor and a rich observability story, with Phase-2 work scoped around networking, async execution, and production hardening.
-
-Contributors should use this document as a starting point, then consult source files and TODOs for implementation details and upcoming work.
+1. Start with [`src/zerver/root.zig`](../src/zerver/root.zig) and [`docs/API.md`](API.md).
+2. Read [`examples/blog_crud.zig`](../examples/blog_crud.zig) to see real SQLite + `CtxView` + `comptimeValidatePipeline` + X-ray timeline tracing in action.
+3. Inspect [`src/zerver/core/core.zig`](../src/zerver/core/core.zig) and [`src/zerver/core/ctx.zig`](../src/zerver/core/ctx.zig) for `SlotSchema`, `CtxView`, `step`, and validation.
+4. Trace a request through [`src/zerver/impure/server.zig`](../src/zerver/impure/server.zig) and [`src/zerver/impure/executor.zig`](../src/zerver/impure/executor.zig).
+5. Explore [`src/zerver/ipc/dll_abi.zig`](../src/zerver/ipc/dll_abi.zig), [`src/zingest/main.zig`](../src/zingest/main.zig), and [`src/zupervisor/main.zig`](../src/zupervisor/main.zig) for multi-process hot reload.

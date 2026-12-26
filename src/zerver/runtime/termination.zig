@@ -32,21 +32,36 @@ pub fn installHandlers() !void {
 
 const windows = std.os.windows;
 
+const CTRL_C_EVENT: windows.DWORD = 0;
+const CTRL_BREAK_EVENT: windows.DWORD = 1;
+const CTRL_CLOSE_EVENT: windows.DWORD = 2;
+const CTRL_LOGOFF_EVENT: windows.DWORD = 5;
+const CTRL_SHUTDOWN_EVENT: windows.DWORD = 6;
+
+const HandlerRoutine = *const fn (ctrl_type: windows.DWORD) callconv(.winapi) windows.BOOL;
+
+extern "kernel32" fn SetConsoleCtrlHandler(
+    handler_routine: ?HandlerRoutine,
+    add: windows.BOOL,
+) callconv(.winapi) windows.BOOL;
+
 fn installWindowsHandler() !void {
-    try windows.SetConsoleCtrlHandler(consoleCtrlHandler, true);
+    if (SetConsoleCtrlHandler(consoleCtrlHandler, .TRUE) == .FALSE) {
+        return error.SetConsoleCtrlHandlerFailed;
+    }
 }
 
-pub export fn consoleCtrlHandler(ctrl_type: windows.DWORD) callconv(.c) windows.BOOL {
+pub export fn consoleCtrlHandler(ctrl_type: windows.DWORD) callconv(.winapi) windows.BOOL {
     switch (ctrl_type) {
-        windows.CTRL_C_EVENT => handleTermination("CTRL_C_EVENT"),
-        windows.CTRL_BREAK_EVENT => handleTermination("CTRL_BREAK_EVENT"),
-        windows.CTRL_CLOSE_EVENT => handleTermination("CTRL_CLOSE_EVENT"),
-        windows.CTRL_LOGOFF_EVENT => handleTermination("CTRL_LOGOFF_EVENT"),
-        windows.CTRL_SHUTDOWN_EVENT => handleTermination("CTRL_SHUTDOWN_EVENT"),
-        else => return windows.FALSE,
+        CTRL_C_EVENT => handleTermination("CTRL_C_EVENT"),
+        CTRL_BREAK_EVENT => handleTermination("CTRL_BREAK_EVENT"),
+        CTRL_CLOSE_EVENT => handleTermination("CTRL_CLOSE_EVENT"),
+        CTRL_LOGOFF_EVENT => handleTermination("CTRL_LOGOFF_EVENT"),
+        CTRL_SHUTDOWN_EVENT => handleTermination("CTRL_SHUTDOWN_EVENT"),
+        else => return .FALSE,
     }
 
-    return windows.TRUE;
+    return .TRUE;
 }
 
 fn installPosixHandler() !void {
@@ -54,7 +69,7 @@ fn installPosixHandler() !void {
 
     var action = posix.Sigaction{
         .handler = .{ .handler = posixSignalHandler },
-        .mask = std.posix.sigemptyset(),
+        .mask = posix.sigemptyset(),
         .flags = 0,
     };
 
@@ -62,7 +77,7 @@ fn installPosixHandler() !void {
     posix.sigaction(posix.SIG.TERM, &action, null);
 }
 
-fn posixSignalHandler(sig: c_int) callconv(.c) void {
+fn posixSignalHandler(sig: std.posix.SIG) callconv(.c) void {
     const signal_name = switch (sig) {
         std.posix.SIG.INT => "SIGINT",
         std.posix.SIG.TERM => "SIGTERM",
